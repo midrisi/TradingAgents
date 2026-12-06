@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Deterministic market-facts block for pipeline prompt injection.
+
+Computes the price statistics the LLM agents kept getting wrong (peak dates,
+drawdown percentages, silently mixed price bases) directly from raw data:
+  NSE symbols    -> IN_data bhav CSVs (unadjusted closes)
+  BTCUSD         -> Coinbase Exchange daily candles
+  XAUUSD/XAGUSD -> Yahoo chart API (split/dividend adjusted)
+
+The pipeline injects the output into the quant/risk/macro/tail-risk briefs and
+the final synthesis prompt so agents quote authoritative levels and dates, and
+state basis differences explicitly instead of contradicting themselves.
+
+stdlib + system curl only. Never exits nonzero without printing a fallback note.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+
+YAHOO = {"XAUUSD": "GC=F", "XAGUSD": "SI=F"}
+TRADING_DAYS = 252
+
+
+def curl(url: str) -> str:
+    proc = subprocess.run(
+        ["curl", "-s", "--max-time", "30", "-H", "User-Agent: Mozilla/5.0", url],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl failed: {url}")
+    return proc.stdout
+
+
+def _dedup(rows: list[tuple[str, float, float]]) -> list[tuple[str, float, float]]:
+    dedup: dict[str, tuple[float, float]] = {}
+    for day, close, vol in rows:
+        dedup[day] = (close, vol)
+    return [(day, c, v) for day, (c, v) in sorted(dedup.items())]
+
+
+def nse_series(base: str, data_dir: str, as_of: str) -> tuple[list, str]:
+    path = f"{data_dir}/{base}.csv"
+    rows: list[tuple[str, float, float]] = []
+    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+        for row in csv.reader(fh):
+            if len(row) < 10 or not re.match(r"^\d{4}-\d{2}-\d{2}$", row[0]):
+                continue
+            if row[0] > as_of:
+                continue
+            try:
+                rows.append((row[0], float(row[6]), float(row[9])))
+            except ValueError:
+                continue
+    rows.sort()
+    return _dedup(rows), "NSE bhavcopy closes (unadjusted; dividends appear as gaps)"
+
+
+def coinbase_series(as_of: str) -> tuple[list, str]:
+    end = datetime.datetime.strptime(as_of, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+    end += datetime.timedelta(days=1)
+    start = end - datetime.timedelta(days=730)
+    rows: list[tuple[str, float, float]] = []
+    cur = end
+    while cur > start:
+        chunk = cur - datetime.timedelta(days=297)
+        url = (
+            "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400"
+            f"&start={chunk.strftime('%Y-%m-%dT%H:%M:%SZ')}&end={cur.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        )
+        data = json.loads(curl(url))
+        if isinstance(data, dict):
+            raise RuntimeError(f"Coinbase API error: {data}")
+        for row in data:
+            if row[5] <= 0:
+                continue  # zero-volume placeholder bar
+            day = datetime.datetime.fromtimestamp(row[0], datetime.timezone.utc).date().isoformat()
+            if day <= as_of:
+                rows.append((day, float(row[4]), float(row[5])))
+        cur = chunk
+    return _dedup(rows), "Coinbase Exchange daily candles (real BTC/USD spot, unadjusted)"
+
+
+def yahoo_series(yahoo_symbol: str, as_of: str) -> tuple[list, str]:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?range=2y&interval=1d"
+    data = json.loads(curl(url))
+    result = data.get("chart", {}).get("result")
+    if not result:
+        raise RuntimeError(f"Yahoo returned no result for {yahoo_symbol}")
+    res = result[0]
+    offset = res.get("meta", {}).get("gmtoffset", 0) or 0
+    tz = datetime.timezone(datetime.timedelta(seconds=offset))
+    stamps = res.get("timestamp") or []
+    quote = (res.get("indicators", {}).get("quote") or [{}])[0]
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+    rows: list[tuple[str, float, float]] = []
+    for i, ts in enumerate(stamps):
+        if i >= len(closes) or closes[i] is None:
+            continue
+        day = datetime.datetime.fromtimestamp(ts, tz).date().isoformat()
+        if day > as_of:
+            continue
+        vol = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
+        rows.append((day, float(closes[i]), vol))
+    rows.sort()
+    return _dedup(rows), "Yahoo daily bars (split/dividend adjusted)"
+
+
+def wilder_rsi(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        ch = closes[i] - closes[i - 1]
+        gains += max(ch, 0.0)
+        losses += max(-ch, 0.0)
+    avg_gain, avg_loss = gains / period, losses / period
+    for i in range(period + 1, len(closes)):
+        ch = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(ch, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-ch, 0.0)) / period
+    if avg_loss == 0:
+        return 100.0
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+
+def stdev(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    mean = sum(values) / len(values)
+    var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+    return math.sqrt(var)
+
+
+def max_drawdown(closes: list[float], dates: list[str]) -> tuple[float, str, float, float, str] | None:
+    """Worst peak-to-trough drawdown over the window: (dd%, peak_date, trough%, trough_date)."""
+    if not closes:
+        return None
+    peak = closes[0]
+    peak_date = dates[0]
+    worst = 0.0
+    worst_peak = worst_trough = peak
+    worst_peak_date = worst_trough_date = peak_date
+    for close, day in zip(closes, dates):
+        if close >= peak:
+            peak = close
+            peak_date = day
+        dd = close / peak - 1.0
+        if dd < worst:
+            worst = dd
+            worst_peak = peak
+            worst_peak_date = peak_date
+            worst_trough = close
+            worst_trough_date = day
+    return worst * 100.0, worst_peak_date, worst_peak, worst_trough, worst_trough_date
+
+
+MACRO_SYMBOLS = [
+    ("^TNX", "US 10Y treasury yield"),
+    ("DX-Y.NYB", "US Dollar Index (DXY)"),
+    ("^VIX", "CBOE VIX"),
+    ("BZ=F", "Brent crude front month (USD)"),
+]
+DEFAULT_FII_CSV = "/home/ubuntu/stock_trading_scripts/fiidii_daily_cache.csv"
+
+
+def curl_raw(extra: list, url: str) -> str:
+    proc = subprocess.run(
+        ["curl", "-s", "--max-time", "30", "-H", "User-Agent: Mozilla/5.0", *extra, url],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"curl failed: {url}")
+    return proc.stdout
+
+
+def yahoo_macro_last(yahoo_symbol: str, as_of: str) -> tuple | None:
+    """Latest (value, date, value_5_sessions_earlier) on/before as_of via Yahoo chart API.
+
+    FRED's keyless CSV endpoint rate-limits bursts hard from this host; the Yahoo
+    chart API (already used for XAU/XAG and working reliably) serves the same
+    macro series: ^TNX, DX-Y.NYB (real DXY), ^VIX, BZ=F.
+    """
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?range=1mo&interval=1d"
+    data = json.loads(curl(url))
+    result = data.get("chart", {}).get("result")
+    if not result:
+        raise RuntimeError(f"Yahoo chart returned no result for {yahoo_symbol}")
+    res = result[0]
+    offset = res.get("meta", {}).get("gmtoffset", 0) or 0
+    tz = datetime.timezone(datetime.timedelta(seconds=offset))
+    stamps = res.get("timestamp") or []
+    closes = (res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+    pts: list[tuple[str, float]] = []
+    for i, ts in enumerate(stamps):
+        if i >= len(closes) or closes[i] is None:
+            continue
+        d = datetime.datetime.fromtimestamp(ts, tz).date().isoformat()
+        if d > as_of:
+            continue
+        pts.append((d, float(closes[i])))
+    if not pts:
+        return None
+    d, v = pts[-1]
+    if yahoo_symbol == "^TNX" and v > 20:  # Yahoo has used a x10 convention historically
+        v /= 10.0
+    prev = pts[-6][1] if len(pts) >= 6 else pts[0][1]
+    return v, d, prev
+
+
+def macro_block(as_of: str) -> str:
+    lines = ["### MACRO CONTEXT (Yahoo chart API; latest value on/before as-of; change vs 5 sessions earlier)"]
+    for i, (sid, label) in enumerate(MACRO_SYMBOLS):
+        if i:
+            time.sleep(1.0)  # polite spacing between series
+        try:
+            got = yahoo_macro_last(sid, as_of)
+            if got:
+                v, d, prev = got
+                lines.append(f"- {label} ({sid}): {v:,.2f} on {d} (5-session change {v - prev:+,.2f})")
+            else:
+                lines.append(f"- {label} ({sid}): NO_DATA_AVAILABLE")
+        except Exception as exc:
+            lines.append(f"- {label} ({sid}): fetch failed ({str(exc)[:60]})")
+    return "\n".join(lines)
+
+
+def fii_dii_block(as_of: str, csv_path: str) -> str:
+    try:
+        with open(csv_path, newline="", encoding="utf-8", errors="replace") as fh:
+            rows = [r for r in csv.reader(fh) if len(r) >= 3 and re.match(r"^\d{4}-\d{2}-\d{2}$", r[0]) and r[0] <= as_of]
+    except OSError as exc:
+        return f"### FII/DII FLOWS: NO_DATA_AVAILABLE ({str(exc)[:80]})"
+    if not rows:
+        return "### FII/DII FLOWS: NO_DATA_AVAILABLE (no sessions on/before as-of)"
+    rows.sort()
+
+    def fnum(s):
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    lines = ["### FII/DII FLOWS (NSE provisional daily; local collector; Rs crore net cash buy-sell)"]
+    for r in rows[-10:]:
+        fii, dii = fnum(r[1]), fnum(r[2])
+        fs = f"{fii:+,.0f}" if fii is not None else (r[1] or "-")
+        ds = f"{dii:+,.0f}" if dii is not None else (r[2] or "-")
+        lines.append(f"- {r[0]}: FII net {fs} | DII net {ds}")
+
+    def total(rs, idx):
+        vals = [fnum(r[idx]) for r in rs if len(r) > idx]
+        vals = [v for v in vals if v is not None]
+        return sum(vals) if vals else None
+
+    parts = []
+    for label, tf, td in (("5-session", total(rows[-5:], 1), total(rows[-5:], 2)),
+                          ("20-session", total(rows[-20:], 1), total(rows[-20:], 2))):
+        if tf is not None:
+            parts.append(f"{label}: FII {tf:+,.0f}" + (f", DII {td:+,.0f}" if td is not None else ""))
+    if parts:
+        lines.append("Cumulative net flows - " + " | ".join(parts))
+    pcr = [fnum(r[6]) for r in rows[-5:] if len(r) > 6]
+    pcr = [v for v in pcr if v is not None]
+    if pcr:
+        lines.append(f"Put-call ratio (avg of last 5 sessions with data): {sum(pcr) / len(pcr):.2f}")
+    lines.append("Note: FII/DII cash figures are NSE provisional until settlement; use as flow context, not a standalone signal.")
+    return "\n".join(lines)
+
+
+def mfi14(closes: list, vols: list, period: int = 14) -> float | None:
+    """Money Flow Index with close as typical price (sources here carry no H/L). Wilder smoothing."""
+    if len(closes) < period + 1 or not vols or sum(vols[-(period + 1):]) <= 0:
+        return None
+    pos = neg = 0.0
+    for i in range(1, period + 1):
+        mf = closes[i] * vols[i]
+        if closes[i] >= closes[i - 1]:
+            pos += mf
+        else:
+            neg += mf
+    avg_pos, avg_neg = pos / period, neg / period
+    for i in range(period + 1, len(closes)):
+        mf = closes[i] * vols[i]
+        if closes[i] >= closes[i - 1]:
+            avg_pos = (avg_pos * (period - 1) + mf) / period
+        else:
+            avg_neg = (avg_neg * (period - 1) + mf) / period
+    if avg_neg == 0:
+        return 100.0
+    return 100.0 - 100.0 / (1.0 + avg_pos / avg_neg)
+
+
+def _raw_field(d: dict, key: str):
+    v = (d.get(key) or {}).get("raw")
+    return v
+
+
+def yahoo_earnings_block(base: str, cache_dir: str, ttl: int = 43200) -> str:
+    """Forward P/E, PEG, EPS estimates and surprise history via Yahoo quoteSummary.
+
+    Yahoo requires a cookie+crumb pair for quoteSummary since 2023; the cookie jar and
+    a 12h JSON cache live in cache_dir so repeated runs do not refetch.
+    """
+    cache = os.path.join(cache_dir, f"yahoo_{base}.json")
+    data = None
+    if os.path.exists(cache):
+        try:
+            with open(cache, encoding="utf-8") as fh:
+                blob = json.load(fh)
+            if time.time() - float(blob.get("ts", 0)) < ttl and blob.get("result"):
+                data = blob["result"]
+        except (OSError, ValueError):
+            data = None
+    if data is None:
+        jar = os.path.join(cache_dir, "yahoo_cookies.txt")
+        try:
+            curl_raw(["-c", jar, "-o", "/dev/null"], "https://fc.yahoo.com")
+        except RuntimeError:
+            pass  # 404 body still sets the cookies
+        crumb = curl_raw(["-b", jar, "-c", jar], "https://query1.finance.yahoo.com/v1/test/getcrumb").strip()
+        if not crumb or len(crumb) > 60:
+            raise RuntimeError("yahoo crumb unavailable")
+        url = (f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{base}.NS"
+               f"?modules=financialData,defaultKeyStatistics,earningsTrend,earningsHistory&crumb={crumb}")
+        blob = json.loads(curl_raw(["-b", jar], url))
+        result = (blob.get("quoteSummary") or {}).get("result")
+        if not result:
+            raise RuntimeError(f"quoteSummary error: {str(blob)[:100]}")
+        data = result[0]
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "result": data}, fh)
+
+    fd = data.get("financialData") or {}
+    ks = data.get("defaultKeyStatistics") or {}
+    lines = [f"### YAHOO ANALYST ESTIMATES - {base}.NS (quoteSummary; coverage can be thin, check analyst counts)"]
+    peg = _raw_field(ks, "pegRatio")
+    fpe = _raw_field(fd, "forwardPE")
+    tpe = _raw_field(fd, "trailingPE")
+    rg = _raw_field(fd, "revenueGrowth")
+    if peg is not None:
+        lines.append(f"- PEG ratio (Yahoo basis): {peg}")
+    if fpe is not None:
+        lines.append(f"- Forward P/E (Yahoo): {fpe}" + (f"; trailing P/E {tpe}" if tpe is not None else ""))
+    elif tpe is not None:
+        lines.append(f"- Trailing P/E (Yahoo): {tpe}")
+    if rg is not None:
+        lines.append(f"- Latest quarterly revenue growth (y/y): {rg * 100:+.1f}%")
+    trend = (data.get("earningsTrend") or {}).get("trend") or []
+    for t in trend:
+        period = t.get("period")
+        est = (t.get("earningsEstimate") or {})
+        avg = (est.get("avg") or {}).get("raw")
+        n = (est.get("numberOfAnalysts") or {}).get("raw")
+        end = t.get("endDate")
+        g = (t.get("growth") or {}).get("raw")
+        if period and avg is not None:
+            gs = f", y/y growth {g * 100:+.1f}%" if g is not None else ""
+            lines.append(f"- EPS estimate {period} (ending {end}): avg {avg}" + (f", {n} analyst(s)" if n is not None else "") + gs)
+    hist = (data.get("earningsHistory") or {}).get("history") or []
+    for h in hist[:4]:
+        q = h.get("quarter")
+        qkey = "?"
+        if isinstance(q, dict) and q:
+            fmt = q.get("fmt")
+            if fmt:
+                qkey = str(fmt)
+            elif q.get("raw") is not None:
+                try:
+                    ts = int(float(q["raw"]))
+                    mo = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).month
+                    yr = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).year
+                    qkey = f"{yr}Q{(mo - 1) // 3 + 1}"
+                except (ValueError, OSError, OverflowError):
+                    qkey = str(q.get("raw"))
+            else:
+                qkey = "?"
+        elif q is not None:
+            qkey = str(q)
+        a = (h.get("epsActual") or {}).get("raw")
+        e = (h.get("epsEstimate") or {}).get("raw")
+        s = (h.get("surprisePercent") or {}).get("fmt")
+        if a is not None:
+            lines.append(f"- {qkey}: EPS actual {a} vs estimate {e}" + (f" (surprise {s})" if s else ""))
+    lines.append("- Coverage caveat: analyst counts may be 1; treat forward figures as indicative, and reconcile against the verified price block above.")
+    return "\n".join(lines)
+
+
+def _validate_series(series, as_of, symbol=""):
+    """Return (ok, issues) for a [(date, close, volume)] price series.
+
+    Validates internal consistency: duplicate dates, non-positive/non-finite
+    closes, look-ahead (last bar after as_of), stale series (last bar much
+    older than as_of), unexpected calendar gaps, and weekend as_of for NSE
+    equities (which never trade Saturday/Sunday).
+    """
+    issues = []
+    if len(series) < 2:
+        return False, ["price series too short"]
+    dates = [d for d, _, _ in series]
+    closes = [c for _, c, _ in series]
+    if len(set(dates)) != len(dates):
+        issues.append("duplicate dates in price series")
+    if any((not isinstance(c, (int, float)) or not math.isfinite(c) or c <= 0) for c in closes):
+        issues.append("non-positive or non-finite close in price series")
+    try:
+        last = datetime.date.fromisoformat(str(dates[-1])[:10])
+        asof = datetime.date.fromisoformat(str(as_of)[:10])
+        if last < asof:
+            issues.append(f"last bar {dates[-1]} is older than as_of {as_of}")
+        elif last > asof:
+            issues.append(f"last bar {dates[-1]} is after as_of {as_of} (look-ahead risk)")
+    except Exception:
+        issues.append("unparseable date in price series")
+
+    # Calendar validation: consecutive-bar gaps should be 1-4 days (weekends and
+    # short holidays). A larger gap means missing sessions -> stale/incorrect data.
+    try:
+        parsed_dates = [datetime.date.fromisoformat(str(d)[:10]) for d in dates]
+        max_gap = max(
+            (b - a).days for a, b in zip(parsed_dates, parsed_dates[1:])
+        ) if len(parsed_dates) > 1 else 0
+        if max_gap > 4:
+            issues.append(f"calendar gap of {max_gap} days between consecutive bars (missing sessions?)")
+        asof_d = datetime.date.fromisoformat(str(as_of)[:10])
+        if str(symbol).upper().endswith(".NS") and asof_d.weekday() >= 5:
+            issues.append(f"as_of {as_of} is a weekend — NSE does not trade Saturday/Sunday")
+    except Exception:
+        pass  # date issues already reported above
+    return not issues, issues
+
+
+def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "reports/facts_cache",
+                fii_csv: str = "") -> str:
+    s = symbol.upper()
+    if not fii_csv:
+        fii_csv = os.environ.get("FII_DII_CSV", DEFAULT_FII_CSV)
+    os.makedirs(cache_dir, exist_ok=True)
+    if s.startswith("BTCUSD"):
+        series, basis = coinbase_series(as_of)
+    elif s.endswith(".NS"):
+        series, basis = nse_series(s.split(".")[0], data_dir, as_of)
+    elif s in YAHOO:
+        series, basis = yahoo_series(YAHOO[s], as_of)
+    else:
+        return ("FACTS_STATUS: UNAVAILABLE — unknown symbol class\n"
+                "NO_DATA_AVAILABLE (market facts: unknown symbol class)")
+    if len(series) < 2:
+        return ("FACTS_STATUS: UNAVAILABLE — price series too short\n"
+                "NO_DATA_AVAILABLE (market facts: price series too short)")
+    facts_ok, facts_issues = _validate_series(series, as_of, symbol)
+
+    dates = [d for d, _, _ in series]
+    closes = [c for _, c, _ in series]
+    vols = [v for _, _, v in series]
+    window = closes[-TRADING_DAYS:]
+    window_dates = dates[-TRADING_DAYS:]
+
+    status_line = f"FACTS_STATUS: {'OK' if facts_ok else 'DEGRADED'}"
+    if facts_issues:
+        status_line += " — " + "; ".join(facts_issues)
+    lines = [
+        status_line,
+        "### VERIFIED MARKET FACTS (pipeline-computed from raw data; authoritative for levels, dates and percentages)",
+        f"Price basis: {basis}",
+        f"Sessions: {len(series)} daily bars, {dates[0]} to {dates[-1]}; as-of session {as_of}",
+    ]
+    last_close, prev_close = closes[-1], closes[-2]
+    chg = (last_close / prev_close - 1.0) * 100.0 if prev_close else 0.0
+    vol20 = vols[-20:]
+    avg_vol = sum(vol20) / len(vol20) if vol20 else 0.0
+    lines.append(
+        f"Latest close: {last_close:.2f} on {dates[-1]} (prev {prev_close:.2f}, day change {chg:+.2f}%); "
+        f"volume {vols[-1]:,.0f} vs 20d avg {avg_vol:,.0f}"
+    )
+    hi = max(window)
+    lo = min(window)
+    hi_date = window_dates[window.index(hi)]
+    lo_date = window_dates[window.index(lo)]
+    lines.append(f"52-week closes: high {hi:.2f} on {hi_date}; low {lo:.2f} on {lo_date}")
+    if len(closes) >= 50:
+        sma50 = sum(closes[-50:]) / 50
+        line = f"SMA50 {sma50:.2f}"
+        if len(closes) >= 200:
+            sma200 = sum(closes[-200:]) / 200
+            cross = "death cross (SMA50 < SMA200)" if sma50 < sma200 else "golden cross (SMA50 > SMA200)"
+            line += f", SMA200 {sma200:.2f}; {cross}"
+        lines.append(line)
+    rets = [closes[i] / closes[i - 1] - 1.0 for i in range(max(1, len(closes) - 20), len(closes))]
+    vol20_ann = (stdev(rets[-20:]) or 0.0) * math.sqrt(TRADING_DAYS) * 100.0
+    rsi = wilder_rsi(closes)
+    mfi = mfi14(closes, vols)
+    dd = max_drawdown(window, window_dates)
+    risk_line = f"Risk: 20d realized vol {vol20_ann:.1f}% annualized"
+    if rsi is not None:
+        risk_line += f"; RSI14 (Wilder) {rsi:.1f}"
+    if mfi is not None:
+        risk_line += f"; MFI14 (close-based, daily volume) {mfi:.1f}"
+    lines.append(risk_line)
+    if dd is not None and dd[0] < 0:
+        lines.append(
+            f"1y max drawdown: {dd[0]:.1f}% (peak {dd[2]:.2f} on {dd[1]} -> trough {dd[3]:.2f} on {dd[4]})"
+        )
+    lines.append(
+        "Use these figures for levels, dates and percentages. Yahoo bars are split/dividend adjusted while "
+        "NSE bhav and Coinbase are not; if a tool returns a different value for the same statistic, state the "
+        "basis difference explicitly instead of silently contradicting this block."
+    )
+    sections = []
+    try:
+        sections.append(macro_block(as_of))
+    except Exception as exc:
+        sections.append(f"### MACRO CONTEXT: NO_DATA_AVAILABLE ({str(exc)[:80]})")
+    if s.endswith(".NS"):
+        try:
+            sections.append(fii_dii_block(as_of, fii_csv))
+        except Exception as exc:
+            sections.append(f"### FII/DII FLOWS: NO_DATA_AVAILABLE ({str(exc)[:80]})")
+        try:
+            sections.append(yahoo_earnings_block(s.split(".")[0], cache_dir))
+        except Exception as exc:
+            sections.append(f"### YAHOO ANALYST ESTIMATES: NO_DATA_AVAILABLE ({str(exc)[:80]})")
+    if sections:
+        lines.append("")
+        lines.extend(sections)
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--symbol", required=True)
+    ap.add_argument("--as-of", required=True)
+    ap.add_argument("--data-dir", default="IN_data")
+    ap.add_argument("--cache-dir", default=os.environ.get("FACTS_CACHE_DIR", "reports/facts_cache"))
+    ap.add_argument("--fii-csv", default=os.environ.get("FII_DII_CSV", DEFAULT_FII_CSV))
+    args = ap.parse_args()
+    try:
+        print(build_block(args.symbol, args.as_of, args.data_dir, args.cache_dir, args.fii_csv))
+    except Exception as exc:  # never fail the pipeline over facts
+        print(f"NO_DATA_AVAILABLE (market facts computation failed: {str(exc)[:120]})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

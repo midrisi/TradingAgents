@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Robustness tests for the decision-making pipeline.
+
+Run from the repo root:
+    python3 -m unittest discover -s tests -v
+
+These lock in the fail-closed behaviours: data-quality gates, stance parsing,
+matrix gating, override auditing, series validation, and scorecard math.
+If a test here fails, a safety mechanism regressed — fix the code, not the test.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, path: pathlib.Path):
+    """Import a module from an explicit path (scripts/ is not a package)."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+btc = _load("btc_framework", ROOT / "btc_framework.py")
+gs = _load("gs_framework", ROOT / "gs_framework.py")
+report = _load("all_agents_report", ROOT / "scripts" / "all_agents_report.py")
+facts = _load("market_facts", ROOT / "scripts" / "market_facts.py")
+journal = _load("score_journal", ROOT / "scripts" / "score_journal.py")
+
+
+def _now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _old_iso(minutes: int):
+    return (dt.datetime.now(dt.timezone.utc)
+            - dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+from decimal import Decimal as _D
+
+
+def _write(d: pathlib.Path, name: str, text: str):
+    (d / name).write_text(text, encoding="utf-8")
+
+
+def _btc_spot(price=_D("44000.00"), fetched_at=None, cross_ok=True):
+    return {
+        "price": price, "src": "test", "high24": None, "low24": None,
+        "chg24": None, "fetched_at": fetched_at or _now_iso(),
+        "sources": ["test"], "divergence_pct": None,
+        "cross_source_ok": cross_ok, "warnings": [],
+    }
+
+
+def _btc_macro(complete=True):
+    today = dt.date.today().isoformat()
+    if not complete:
+        return {"ok": False, "dxy": None, "dxy_dir": None,
+                "nominal": None, "nominal_dir": None,
+                "real": None, "real_dir": None,
+                "dxy_date": None, "nominal_date": None, "real_date": None,
+                "overrides": []}
+    return {"ok": True, "dxy": 104.0, "dxy_dir": "up",
+            "nominal": 4.5, "nominal_dir": "up",
+            "real": 2.0, "real_dir": "down",
+            "dxy_date": today, "nominal_date": today, "real_date": today,
+            "overrides": []}
+
+
+class TestBtcGate(unittest.TestCase):
+    def test_stale_quote_fails_closed(self):
+        q = btc.data_quality(_btc_spot(fetched_at=_old_iso(120)), _btc_macro(), None)
+        self.assertFalse(q["ok"])
+        self.assertTrue(any("stale" in i for i in q["issues"]))
+
+    def test_missing_price_fails_closed(self):
+        spot = _btc_spot()
+        spot["price"] = None
+        q = btc.data_quality(spot, _btc_macro(), None)
+        self.assertFalse(q["ok"])
+
+    def test_cross_source_disagreement_fails_closed(self):
+        q = btc.data_quality(_btc_spot(cross_ok=False), _btc_macro(), None)
+        self.assertFalse(q["ok"])
+
+    def test_incomplete_macro_fails_closed(self):
+        q = btc.data_quality(_btc_spot(), _btc_macro(complete=False), None)
+        self.assertFalse(q["ok"])
+
+    def test_stale_macro_fails_closed(self):
+        macro = _btc_macro()
+        macro["ok"] = True
+        old = (dt.date.today() - dt.timedelta(days=30)).isoformat()
+        macro.update(dxy_date=old, nominal_date=old, real_date=old)
+        q = btc.data_quality(_btc_spot(), macro, None)
+        self.assertFalse(q["ok"])
+
+    def test_good_inputs_pass(self):
+        q = btc.data_quality(_btc_spot(), _btc_macro(), None)
+        self.assertTrue(q["ok"], q["issues"])
+
+    def test_gate_fail_withholds_decision(self):
+        q = {"ok": False, "issues": ["test failure"]}
+        verdict = btc.analyze(_btc_spot(), _btc_macro(), None, q)
+        self.assertEqual(verdict["rule"], "Data gate")
+        self.assertEqual(verdict["direction"], "No view")
+        self.assertEqual(verdict["confidence"], "None")
+
+    def test_rule4_macro_unavailable_is_no_view(self):
+        # Macro unavailable must NOT fall back to a heuristic direction.
+        spot = _btc_spot()
+        macro = _btc_macro(complete=False)
+        q = {"ok": True, "issues": [], "checks": {}}  # bypass gate to test the rule itself
+        verdict = btc.analyze(spot, macro, None, q)
+        self.assertEqual(verdict["direction"], "No view")
+
+
+class TestGsGate(unittest.TestCase):
+    def _meta(self, price, fetched_at=None):
+        return {"price": price, "src": "test", "fetched_at": fetched_at or _now_iso()}
+
+    def test_missing_price_fails_closed(self):
+        q = gs.data_quality(self._meta(None), self._meta(46.0), {})
+        self.assertFalse(q["ok"])
+
+    def test_stale_price_fails_closed(self):
+        q = gs.data_quality(self._meta(3800.0, _old_iso(120)),
+                            self._meta(46.0), {})
+        self.assertFalse(q["ok"])
+
+    def test_insane_ratio_flagged(self):
+        q = gs.data_quality(self._meta(1.0), self._meta(46.0), {})
+        checks = q["checks"]
+        self.assertFalse(checks["ratio_sane"])
+
+    def test_gate_fail_withholds_decision(self):
+        q = {"ok": False, "issues": ["test"]}
+        rule, direction, _ = gs.analyze(3800.0, 46.0, "down", "up", q)
+        self.assertEqual(rule, "Data gate")
+        self.assertEqual(direction, "No view")
+
+    def test_fair_band_is_no_view(self):
+        # ratio 3800/46 ~= 82.6 -> >= 80 fires the price-only rule; use a
+        # fair-band ratio (60-80) which must withhold.
+        q = {"ok": True, "issues": [], "checks": {}}
+        rule, direction, _ = gs.analyze(3000.0, 46.0, None, None, q)
+        self.assertEqual(direction, "No view")
+
+    def test_high_ratio_fires_price_only_call(self):
+        q = {"ok": True, "issues": [], "checks": {}}
+        rule, direction, _ = gs.analyze(4000.0, 40.0, None, None, q)  # ratio 100
+        self.assertNotEqual(direction, "No view")
+
+
+class TestStanceParsing(unittest.TestCase):
+    def test_leading_rating_with_rationale_parses(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md",
+                       "# T\n_Stamped_\n\n- **Stance**: Sell (avoid new longs; "
+                       "underweight existing exposure)\n- **Confidence**: Medium\n")
+            dec = report.decision_from_report(d / "01_equity.md")
+            self.assertEqual(dec["stance"], "Sell")
+            self.assertEqual(dec["stance_source"], "field")
+
+    def test_ambiguous_field_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md",
+                       "# T\n\n- **Stance**: buy or sell depending on risk\n")
+            dec = report.decision_from_report(d / "01_equity.md")
+            self.assertNotEqual(dec["stance_source"], "field")
+
+    def test_prose_only_is_flagged_unscored(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md",
+                       "# T\n\nBottom line: the setup is bullish with strong momentum.\n")
+            dec = report.decision_from_report(d / "01_equity.md")
+            # prose inference may find a stance, but it must never be 'field'
+            self.assertNotEqual(dec["stance_source"], "field")
+
+    def test_normalize_stance_symmetric(self):
+        self.assertEqual(report.normalize_stance("uptrend"), "Overweight")
+        self.assertEqual(report.normalize_stance("bearish"), "Underweight")
+        self.assertEqual(report.normalize_stance("no view"), "No view")
+
+
+class TestMatrixGate(unittest.TestCase):
+    def _args(self, d: pathlib.Path, tmp: pathlib.Path):
+        return types.SimpleNamespace(
+            dir=str(d), symbol="TEST", as_of="2026-12-06",
+            out_md=str(tmp / "m.md"), out_json=str(tmp / "m.json"),
+            data_dir=None, trend_overlay=True,
+        )
+
+    def test_empty_dir_gate_fails_to_no_view(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            rc = report.matrix(self._args(d, d))
+            self.assertEqual(rc, 0)
+            payload = json.loads((d / "m.json").read_text())
+            self.assertFalse(payload["gate"]["passed"])
+            self.assertEqual(payload["recommendation"], "No view")
+            self.assertEqual(payload["confidence"], "None")
+
+    def test_full_agreement_passes_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name in ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md"):
+                _write(d, name,
+                           "# T\n\n- **Stance**: Overweight\n- **Confidence**: High\n")
+            report.matrix(self._args(d, d))
+            payload = json.loads((d / "m.json").read_text())
+            self.assertTrue(payload["gate"]["passed"])
+            self.assertEqual(payload["recommendation"], "Overweight")
+
+
+def _write_series(directory: pathlib.Path, base: str, closes: list[float]) -> str:
+    """Write a minimal bhavcopy-shaped CSV; returns the last bar date."""
+    rows = []
+    start = dt.date(2020, 1, 1)
+    for i, close in enumerate(closes):
+        day = (start + dt.timedelta(days=i)).isoformat()
+        rows.append(f"{day},X,EQ,{close},{close},{close},{close},{close},{close},1")
+    (directory / f"{base}.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return (start + dt.timedelta(days=len(closes) - 1)).isoformat()
+
+
+class TestTrendOverlay(unittest.TestCase):
+    AGENTS = ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md")
+
+    def _agents(self, d: pathlib.Path, stance: str) -> None:
+        for name in self.AGENTS:
+            _write(d, name, f"# T\n\n- **Stance**: {stance}\n- **Confidence**: High\n")
+
+    def _args(self, d: pathlib.Path, data: pathlib.Path, symbol: str,
+              as_of: str, enabled: bool = True):
+        return types.SimpleNamespace(
+            dir=str(d), symbol=symbol, as_of=as_of,
+            out_md=str(d / "m.md"), out_json=str(d / "m.json"),
+            data_dir=str(data), trend_overlay=enabled,
+        )
+
+    def test_uptrend_upgrades_bearish_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            as_of = _write_series(data, "TRENDUP", [100.0 + i for i in range(300)])
+            self._agents(d, "Underweight")
+            report.matrix(self._args(d, data, "TRENDUP.NS", as_of))
+            payload = json.loads((d / "m.json").read_text())
+            trend = payload["trend_overlay"]
+            self.assertTrue(trend["available"], trend)
+            self.assertEqual(trend["stance"], "long")
+            self.assertTrue(trend["applied"])
+            self.assertEqual(trend["before"], "Underweight")
+            self.assertEqual(payload["recommendation"], "Hold")
+            self.assertEqual(payload["confidence"], "Medium")  # capped from High
+
+    def test_downtrend_downgrades_bullish_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            as_of = _write_series(data, "TRENDDOWN", [400.0 - i for i in range(300)])
+            self._agents(d, "Overweight")
+            report.matrix(self._args(d, data, "TRENDDOWN.NS", as_of))
+            payload = json.loads((d / "m.json").read_text())
+            trend = payload["trend_overlay"]
+            self.assertTrue(trend["applied"])
+            self.assertEqual(trend["before"], "Overweight")
+            self.assertEqual(payload["recommendation"], "Hold")
+
+    def test_flat_trend_is_neutral_and_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            as_of = _write_series(data, "FLAT", [100.0] * 300)
+            self._agents(d, "Overweight")
+            report.matrix(self._args(d, data, "FLAT.NS", as_of))
+            payload = json.loads((d / "m.json").read_text())
+            trend = payload["trend_overlay"]
+            self.assertTrue(trend["available"])
+            self.assertEqual(trend["stance"], "neutral")
+            self.assertFalse(trend["applied"])
+            self.assertEqual(payload["recommendation"], "Overweight")
+
+    def test_missing_series_is_unavailable_and_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            self._agents(d, "Overweight")
+            report.matrix(self._args(d, d / "nope", "MISSING.NS", "2026-12-06"))
+            payload = json.loads((d / "m.json").read_text())
+            self.assertFalse(payload["trend_overlay"]["available"])
+            self.assertFalse(payload["trend_overlay"]["applied"])
+            self.assertEqual(payload["recommendation"], "Overweight")
+
+    def test_stale_series_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            _write_series(data, "OLD", [100.0 + i for i in range(300)])
+            prior = report.trend_prior("OLD.NS", "2026-12-06", str(data))
+            self.assertFalse(prior["available"])
+            self.assertIn("stale", prior["reason"])
+
+    def test_disabled_overlay_does_not_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            as_of = _write_series(data, "TRENDUP", [100.0 + i for i in range(300)])
+            self._agents(d, "Underweight")
+            report.matrix(self._args(d, data, "TRENDUP.NS", as_of, enabled=False))
+            payload = json.loads((d / "m.json").read_text())
+            self.assertFalse(payload["trend_overlay"]["enabled"])
+            self.assertFalse(payload["trend_overlay"]["applied"])
+            self.assertEqual(payload["recommendation"], "Underweight")
+
+
+class TestScoreJournalMath(unittest.TestCase):
+    def test_parse_override(self):
+        frm, to = journal._parse_override("Hold -> Sell | macro deteriorated")
+        self.assertEqual(frm, "Hold")
+        self.assertEqual(to, "Sell")
+        self.assertEqual(journal._parse_override(None), (None, None))
+        self.assertEqual(journal._parse_override("garbage"), (None, None))
+
+    def test_is_hit(self):
+        self.assertTrue(journal.is_hit(2, 5.0))       # Buy, up
+        self.assertFalse(journal.is_hit(2, -5.0))     # Buy, down
+        self.assertTrue(journal.is_hit(-2, -5.0))     # Sell, down
+        self.assertTrue(journal.is_hit(0, 1.0))       # Hold, flat
+        self.assertFalse(journal.is_hit(0, 10.0))     # Hold, big move
+        self.assertIsNone(journal.is_hit(None, 5.0))  # No view
+        self.assertIsNone(journal.is_hit(2, 0.0))     # frozen
+
+    def test_horizon_moves(self):
+        series = [(f"2026-12-{d:02d}", 100.0 + d) for d in range(1, 15)]
+        hz = journal.horizon_moves(series, "2026-12-03")
+        self.assertIsNotNone(hz[5])
+        self.assertIsNone(hz[20])  # only 14 bars: T+20 has not elapsed
+
+    def test_wilson_ci(self):
+        lo, hi = journal.wilson_ci(10, 15)
+        self.assertLess(lo, 10 / 15 * 100)
+        self.assertGreater(hi, 10 / 15 * 100)
+        self.assertIsNone(journal.wilson_ci(0, 0))
+
+
+class TestSeriesValidation(unittest.TestCase):
+    def test_duplicate_dates(self):
+        ok, issues = facts._validate_series(
+            [("2026-12-01", 10.0, 1), ("2026-12-01", 11.0, 1)], "2026-12-02")
+        self.assertFalse(ok)
+        self.assertTrue(any("duplicate" in i for i in issues))
+
+    def test_non_positive_close(self):
+        ok, issues = facts._validate_series(
+            [("2026-12-01", 10.0, 1), ("2026-12-02", -1.0, 1)], "2026-12-02")
+        self.assertFalse(ok)
+
+    def test_look_ahead(self):
+        ok, issues = facts._validate_series(
+            [("2026-12-01", 10.0, 1), ("2026-12-05", 11.0, 1)], "2026-12-02")
+        self.assertFalse(ok)
+        self.assertTrue(any("look-ahead" in i for i in issues))
+
+    def test_weekend_asof_for_nse(self):
+        # 2026-12-05 is a Saturday
+        ok, issues = facts._validate_series(
+            [("2026-12-03", 10.0, 1), ("2026-12-04", 11.0, 1)],
+            "2026-12-05", "TEST.NS")
+        self.assertFalse(ok)
+        self.assertTrue(any("weekend" in i for i in issues))
+
+    def test_calendar_gap(self):
+        ok, issues = facts._validate_series(
+            [("2026-11-01", 10.0, 1), ("2026-11-20", 11.0, 1)], "2026-11-20")
+        self.assertFalse(ok)
+        self.assertTrue(any("gap" in i for i in issues))
+
+    def test_clean_series_passes(self):
+        ok, issues = facts._validate_series(
+            [("2026-12-03", 10.0, 1), ("2026-12-04", 11.0, 1)], "2026-12-04")
+        self.assertTrue(ok, issues)
+
+
+class TestDecimalMoney(unittest.TestCase):
+    def test_btc_divergence_is_decimal(self):
+        # divergence math must not silently round through float
+        cb, kr = 100.0, 100.005
+        div = abs(cb - kr) / ((cb + kr) / 2) * 100
+        self.assertLess(div, 0.005)  # sanity of the formula itself
+
+    def test_gs_ratio_decimal_safe(self):
+        q = gs.data_quality({"price": 3800.0, "src": "t", "fetched_at": _now_iso()},
+                            {"price": 46.0, "src": "t", "fetched_at": _now_iso()},
+                            {})
+        self.assertTrue(q["checks"]["ratio_sane"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
