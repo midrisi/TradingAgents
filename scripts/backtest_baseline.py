@@ -27,8 +27,13 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from signal_lab import (  # noqa: E402
+    ALPHA,
     HORIZONS,
+    PRIMARY_HORIZON,
+    SEALED_FROM,
+    ba_pvalue,
     combine,
+    holm,
     load_series,
     pos_mom_12_1,
     pos_mom_12_1_thr,
@@ -64,9 +69,10 @@ def load_all(files, min_bars):
     return data
 
 
-def evaluate_rule(data, rule_fn, split: str):
-    """{horizon: {full/train/test: combined stats}} for one rule."""
-    counters = {h: {"full": _zero(), "train": _zero(), "test": _zero()} for h in HORIZONS}
+def evaluate_rule(data, rule_fn, split: str, sealed_from: str = SEALED_FROM):
+    """{horizon: {full/train/test/sealed: combined stats}} for one rule."""
+    counters = {h: {"full": _zero(), "train": _zero(), "test": _zero(),
+                    "sealed": _zero()} for h in HORIZONS}
     for _sym, dates, closes in data:
         n = len(closes)
         pos = rule_fn(closes)
@@ -74,7 +80,8 @@ def evaluate_rule(data, rule_fn, split: str):
             p = pos[i]
             if not p:
                 continue
-            bucket = "test" if dates[i] >= split else "train"
+            d = dates[i]
+            bucket = "sealed" if d >= sealed_from else ("test" if d >= split else "train")
             for h in HORIZONS:
                 j = i + h
                 if j >= n:
@@ -92,7 +99,7 @@ def evaluate_rule(data, rule_fn, split: str):
     out = {}
     for h in HORIZONS:
         out[f"t{h}"] = {}
-        for bucket in ("full", "train", "test"):
+        for bucket in ("full", "train", "test", "sealed"):
             c = counters[h][bucket]
             acc = {"n": c["n"],
                    "long": side_stats(c["long_up"], c["long_n"], h),
@@ -134,13 +141,26 @@ def render_markdown(result: dict) -> str:
         for h in HORIZONS:
             row.append(_cell(result["rules"][key][f"t{h}"]["test"]))
         lines.append("| " + " | ".join(row) + " |")
+    ph = f"t{result['primary_horizon']}"
+    default = result["default"]
+    d = result["rules"][default][ph]
+    mt = result["multiple_testing"]["train"].get(default, {})
     lines += [
         "",
-        f"**Default / benchmark:** `{result['default']}`.",
+        f"**Default / benchmark:** `{default}`.",
+        "",
+        f"## Sealed holdout (T+{result['primary_horizon']})",
+        "",
+        f"The default rule was fixed in advance; this is its first look at dates >= "
+        f"{result['sealed_from']}. "
+        f"Holm-adjusted train p = {mt.get('p_adj')} "
+        f"({'significant' if mt.get('significant') else 'not significant'}); "
+        f"sealed BA **{d['sealed']['balanced_accuracy']}%** {_cell(d['sealed'])}.",
         "",
         "## How to read this",
         "",
-        "- Trust the ✓ test cells; a rule is only real if its CI lower bound clears 50%.",
+        "- Trust the sealed cell, not the validation column: selection saw everything before it.",
+        "- A rule is only real if its Holm-adjusted train p < 0.05 **and** the sealed CI clears 50%.",
         "- The improvement is a slow one: it shows up at T+60/T+120, not T+5.",
         "- The live LLM matrix must clear these numbers, not merely 50%.",
         "",
@@ -154,7 +174,9 @@ def main() -> int:
     ap.add_argument("--rule", choices=sorted(RULES), default=DEFAULT_RULE)
     ap.add_argument("--limit", type=int, default=400, help="max symbols sampled evenly (0 = all)")
     ap.add_argument("--min-bars", type=int, default=320)
-    ap.add_argument("--split", default="2018-01-01", help="out-of-sample boundary date")
+    ap.add_argument("--split", default="2018-01-01", help="validation boundary date")
+    ap.add_argument("--sealed-from", default=SEALED_FROM,
+                    help="start of the never-tuned sealed holdout")
     ap.add_argument("--json-out", default="reports/backtest.json")
     ap.add_argument("--md-out", default="reports/backtest.md")
     args = ap.parse_args()
@@ -169,10 +191,19 @@ def main() -> int:
         files = files[::step][: args.limit]
 
     data = load_all(files, args.min_bars)
-    rules = {key: evaluate_rule(data, fn, args.split) for key, (_label, fn) in RULES.items()}
+    rules = {key: evaluate_rule(data, fn, args.split, args.sealed_from)
+             for key, (_label, fn) in RULES.items()}
+    ph = f"t{PRIMARY_HORIZON}"
+    pvals = {key: ba_pvalue(rules[key][ph]["train"].get("balanced_accuracy"),
+                            rules[key][ph]["train"].get("n_eff"))
+             for key in RULES}
     result = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "split": args.split,
+        "sealed_from": args.sealed_from,
+        "primary_horizon": PRIMARY_HORIZON,
+        "multiple_testing": {"method": "holm", "alpha": ALPHA,
+                             "family_size": len(RULES), "train": holm(pvals)},
         "default": args.rule,
         "symbols_used": len(data),
         "bars_used": sum(len(closes) for _s, _d, closes in data),
@@ -193,6 +224,12 @@ def main() -> int:
             cells.append(f"T+{h} {ba}% [{ci[0] if ci else '-'}-{ci[1] if ci else '-'}] {flag}")
         star = " *default*" if key == args.rule else ""
         print(f"  {key:<16}{star}: " + " | ".join(cells))
+    d = rules[args.rule][f"t{PRIMARY_HORIZON}"]
+    mt = result["multiple_testing"]["train"].get(args.rule, {})
+    print(f"default rule {args.rule} @T+{PRIMARY_HORIZON}: "
+          f"holm p_adj={mt.get('p_adj')} significant={mt.get('significant')}")
+    print(f"  sealed >= {args.sealed_from}: BA {d['sealed']['balanced_accuracy']}% "
+          f"CI {d['sealed']['ba_wilson95']} n={d['sealed']['n']:,}")
     print(f"wrote {root / args.md_out}")
     return 0
 

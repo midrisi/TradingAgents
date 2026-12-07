@@ -14,6 +14,7 @@ Malformed or missing manifests/matrices are skipped, never fatal.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import pathlib
 import sys
@@ -27,14 +28,24 @@ def _load_json(path: pathlib.Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _expired(valid_until, on_date: str):
+    """True when valid_until is before on_date; None if undated/unparseable."""
+    try:
+        until = datetime.date.fromisoformat(str(valid_until)[:10])
+        ref = datetime.date.fromisoformat(str(on_date)[:10])
+    except (TypeError, ValueError):
+        return None
+    return until < ref
+
+
 def summarise(root: pathlib.Path, date: str) -> dict:
     runs_dir = root / "reports" / "all_agents"
-    total = no_view = data_gate = 0
+    total = no_view = data_gate = expired_total = 0
     by_rec: dict[str, int] = {}
     rows: list[dict] = []
     if not runs_dir.exists():
         return {"date": date, "total": 0, "no_view": 0, "data_gate": 0,
-                "by_recommendation": {}, "runs": []}
+                "expired": 0, "by_recommendation": {}, "runs": []}
 
     for run in sorted(runs_dir.iterdir()):
         if not run.is_dir() or run.name == "latest":
@@ -57,11 +68,19 @@ def summarise(root: pathlib.Path, date: str) -> dict:
             no_view += 1
             if passed is False:
                 data_gate += 1
+        validity = matrix.get("validity") or {}
+        valid_until = validity.get("valid_until") if isinstance(validity, dict) else None
+        ref = date or datetime.date.today().isoformat()
+        expired = _expired(valid_until, ref)
+        if expired:
+            expired_total += 1
         rows.append({"run": run.name, "as_of": as_of,
-                     "recommendation": rec, "gate_passed": passed})
+                     "recommendation": rec, "gate_passed": passed,
+                     "valid_until": valid_until, "expired": expired})
 
     return {"date": date, "total": total, "no_view": no_view,
-            "data_gate": data_gate, "by_recommendation": by_rec, "runs": rows}
+            "data_gate": data_gate, "expired": expired_total,
+            "by_recommendation": by_rec, "runs": rows}
 
 
 def main() -> int:
@@ -77,7 +96,8 @@ def main() -> int:
     else:
         recs = ", ".join(f"{k}={v}" for k, v in sorted(result["by_recommendation"].items()))
         print(f"{result['total']} run(s) on {result['date'] or 'any date'}: {recs or 'none'}")
-        print(f"no_view={result['no_view']} data_gate={result['data_gate']}")
+        print(f"no_view={result['no_view']} data_gate={result['data_gate']} "
+              f"expired={result['expired']}")
     return 0
 
 

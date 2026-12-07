@@ -32,9 +32,13 @@ import json
 import math
 import pathlib
 import re
+import statistics
 import sys
 
 HORIZONS = (5, 20, 60, 120)
+PRIMARY_HORIZON = 20          # the one pre-declared decision horizon
+SEALED_FROM = "2024-01-01"    # never used for selection
+ALPHA = 0.05                  # family-wise error rate
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -322,20 +326,45 @@ def combine(acc: dict) -> dict:
     long_s, short_s = acc["long"], acc["short"]
     if not long_s or not short_s:
         return {"n": acc["n"], "balanced_accuracy": None,
-                "ba_wilson95": None, "long": long_s, "short": short_s}
+                "ba_wilson95": None, "n_eff": None, "long": long_s, "short": short_s}
     ba = (long_s["rate"] + short_s["rate"]) / 2
     lo = (long_s["wilson95"][0] + short_s["wilson95"][0]) / 2
     hi = (long_s["wilson95"][1] + short_s["wilson95"][1]) / 2
     return {"n": acc["n"], "balanced_accuracy": round(ba, 2),
             "ba_wilson95": [round(lo, 2), round(hi, 2)],
+            "n_eff": min(long_s["n_eff"], short_s["n_eff"]),
             "long": long_s, "short": short_s}
 
 
-def evaluate(files, split: str, min_bars: int):
+def ba_pvalue(ba_pct, n_eff):
+    """Two-sided p-value that balanced accuracy differs from 50% (normal approx)."""
+    if ba_pct is None or not n_eff or n_eff <= 0:
+        return None
+    z = (ba_pct / 100.0 - 0.5) / (0.5 / math.sqrt(n_eff))
+    return 2.0 * (1.0 - statistics.NormalDist().cdf(abs(z)))
+
+
+def holm(pvals: dict, alpha: float = ALPHA) -> dict:
+    """Holm step-down correction. Returns {name: {p, p_adj, significant}}."""
+    items = sorted(((n, p) for n, p in pvals.items() if p is not None), key=lambda x: x[1])
+    m = len(items)
+    out: dict = {}
+    prev = 0.0
+    for i, (name, p) in enumerate(items):
+        adj = min(1.0, (m - i) * p)
+        adj = max(adj, prev)
+        prev = adj
+        out[name] = {"p": round(p, 6), "p_adj": round(adj, 6), "significant": adj < alpha}
+    for name in pvals:
+        out.setdefault(name, {"p": None, "p_adj": None, "significant": False})
+    return out
+
+
+def evaluate(files, split: str, min_bars: int, sealed_from: str = SEALED_FROM):
     cfg = configs()
-    # results[cfg][h][bucket][side] counters
+    buckets = ("train", "test", "sealed")
     zero = lambda: {"n": 0, "long_n": 0, "long_up": 0, "short_n": 0, "short_down": 0}
-    res = {name: {h: {"train": zero(), "test": zero()} for h in HORIZONS}
+    res = {name: {h: {b: zero() for b in buckets} for h in HORIZONS}
            for name, _ in cfg}
     used = bars = 0
 
@@ -356,7 +385,8 @@ def evaluate(files, split: str, min_bars: int):
                     j = i + h
                     if j >= n:
                         continue
-                    bucket = "train" if dates[i] < split else "test"
+                    d = dates[i]
+                    bucket = "sealed" if d >= sealed_from else ("test" if d >= split else "train")
                     c = res[name][h][bucket]
                     moved = closes[j] - closes[i]
                     if p > 0:
@@ -371,33 +401,95 @@ def evaluate(files, split: str, min_bars: int):
     for name, _ in cfg:
         for h in HORIZONS:
             per = {}
-            for bucket in ("train", "test"):
+            for bucket in buckets:
                 c = res[name][h][bucket]
                 acc = {"n": c["n"],
                        "long": side_stats(c["long_up"], c["long_n"], h),
                        "short": side_stats(c["short_down"], c["short_n"], h)}
                 per[bucket] = combine(acc)
             out[name][f"t{h}"] = per
+
+    primary = f"t{PRIMARY_HORIZON}"
+    pvals = {name: ba_pvalue(out[name][primary]["train"].get("balanced_accuracy"),
+                             out[name][primary]["train"].get("n_eff"))
+             for name, _ in cfg}
+    holm_res = holm(pvals)
+    eligible = [(name, out[name][primary]["train"]["balanced_accuracy"])
+                for name, _ in cfg
+                if out[name][primary]["train"]["balanced_accuracy"] is not None]
+    selected = max(eligible, key=lambda x: x[1])[0] if eligible else None
+    selected_info = None
+    if selected:
+        selected_info = {
+            "rule": selected,
+            "train": out[selected][primary]["train"],
+            "validation": out[selected][primary]["test"],
+            "sealed": out[selected][primary]["sealed"],
+            "train_holm": holm_res.get(selected),
+        }
+
     return {"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "split": split, "symbols_used": used, "bars_used": bars,
+            "split": split, "sealed_from": sealed_from,
+            "primary_horizon": PRIMARY_HORIZON, "n_configs": len(cfg),
+            "symbols_used": used, "bars_used": bars,
             "horizons": list(HORIZONS), "results": out,
-            "caveat": "Survivorship (current listings) and selection bias (many signals tested). "
-                      "Trust the test slice, not the best train row."}
+            "multiple_testing": {"method": "holm", "alpha": ALPHA,
+                                 "family_size": len(cfg), "train": holm_res},
+            "selected": selected_info,
+            "caveat": "Survivorship (current listings) applies. Selection used TRAIN only; "
+                      "multiplicity across %d configs is Holm-adjusted at T+%d. "
+                      "The sealed slice is pristine only for rules frozen after %s."
+                      % (len(cfg), PRIMARY_HORIZON, sealed_from)}
+
+
+def _ci(ci) -> str:
+    return f"[{ci[0]}–{ci[1]}]" if ci else "—"
 
 
 def render_markdown(result: dict) -> str:
+    ph = result["primary_horizon"]
     lines = [
         "# Signal lab — can a price signal beat a coin flip?",
         "",
         f"_Generated {result['generated_at']} by `scripts/signal_lab.py`._",
         "",
-        f"Walk-forward split at **{result['split']}**: signals ranked on train, headline on test. "
+        f"Train < **{result['split']}** ≤ validation < **{result['sealed_from']}** ≤ sealed. "
+        f"Selection uses TRAIN only; the sealed slice is never tuned on. "
         f"{result['symbols_used']} symbols / {result['bars_used']:,} bars. "
         f"Metric = balanced accuracy (long TPR + short TNR)/2; coin flip = 50%.",
         "",
         f"> {result['caveat']}",
         "",
     ]
+    mt = result["multiple_testing"]
+    sig = [n for n, d in mt["train"].items() if d.get("significant")]
+    lines += [
+        f"## Selection at the primary horizon (T+{ph}) — Holm-corrected",
+        "",
+        f"{result['n_configs']} signals tested at family-wise alpha {mt['alpha']}. "
+        f"**{len(sig)}** survive correction on train: "
+        + (", ".join(f"`{n}`" for n in sorted(sig)) if sig else "none")
+        + ".",
+        "",
+    ]
+    sel = result.get("selected")
+    if sel:
+        tr, va, se = sel["train"], sel["validation"], sel["sealed"]
+        h = sel.get("train_holm") or {}
+        lines += [
+            f"**Selected on train:** `{sel['rule']}` (train BA {tr['balanced_accuracy']}%, "
+            f"Holm p_adj {h.get('p_adj')}, significant: {h.get('significant')}).",
+            "",
+            "| Slice | n | BA | BA 95% CI | Clears 50%? |",
+            "|---|---|---|---|---|",
+            f"| Train (selection) | {tr['n']:,} | {tr['balanced_accuracy']}% | {_ci(tr['ba_wilson95'])} | {'yes' if tr['ba_wilson95'] and tr['ba_wilson95'][0] > 50 else 'no'} |",
+            f"| Validation | {va['n']:,} | {va['balanced_accuracy']}% | {_ci(va['ba_wilson95'])} | {'yes' if va['ba_wilson95'] and va['ba_wilson95'][0] > 50 else 'no'} |",
+            f"| **Sealed holdout** | {se['n']:,} | {se['balanced_accuracy']}% | {_ci(se['ba_wilson95'])} | {'yes' if se['ba_wilson95'] and se['ba_wilson95'][0] > 50 else 'no'} |",
+            "",
+            "A rule is credible only if it is Holm-significant on train **and** the "
+            "sealed CI lower bound clears 50%. Both, not either.",
+            "",
+        ]
     for h in result["horizons"]:
         key = f"t{h}"
         rows = sorted(
@@ -409,17 +501,13 @@ def render_markdown(result: dict) -> str:
         )
         if not rows:
             continue
-        lines += [f"## T+{h} test results (sorted by balanced accuracy)", "",
-                  "| Signal | Test BA | Test BA 95% CI | Train BA | Test n | Beats 50%? |",
+        lines += [f"## T+{h} validation results (sorted by balanced accuracy)", "",
+                  "| Signal | Validation BA | Validation BA 95% CI | Train BA | Validation n | Beats 50%? |",
                   "|---|---|---|---|---|---|"]
         for name, ba, ci, train_ba, n in rows:
             beats = "yes" if ci and ci[0] > 50.0 else "no"
-            ci_s = f"[{ci[0]}–{ci[1]}]" if ci else "—"
-            lines.append(f"| {name} | {ba}% | {ci_s} | {train_ba}% | {n:,} | {beats} |")
-        # honest selected-on-train row
-        best_train = max(rows, key=lambda x: (x[3] if x[3] is not None else -1))
-        lines += ["", f"**Selected on train:** `{best_train[0]}` → test BA "
-                      f"**{best_train[1]}%** (95% CI {best_train[2]}).", ""]
+            lines.append(f"| {name} | {ba}% | {_ci(ci)} | {train_ba}% | {n:,} | {beats} |")
+        lines.append("")
     lines.append("")
     return "\n".join(lines)
 
@@ -429,7 +517,9 @@ def main() -> int:
     ap.add_argument("--root", default=".")
     ap.add_argument("--limit", type=int, default=300, help="max symbols sampled evenly (0 = all)")
     ap.add_argument("--min-bars", type=int, default=320)
-    ap.add_argument("--split", default="2018-01-01", help="train/test boundary date")
+    ap.add_argument("--split", default="2018-01-01", help="train/validation boundary date")
+    ap.add_argument("--sealed-from", default=SEALED_FROM,
+                    help="start of the never-tuned sealed holdout")
     ap.add_argument("--json-out", default="reports/signal_lab.json")
     ap.add_argument("--md-out", default="reports/signal_lab.md")
     args = ap.parse_args()
@@ -443,11 +533,12 @@ def main() -> int:
         step = max(1, len(files) // args.limit)
         files = files[::step][: args.limit]
 
-    result = evaluate(files, args.split, args.min_bars)
+    result = evaluate(files, args.split, args.min_bars, args.sealed_from)
     (root / args.md_out).write_text(render_markdown(result), encoding="utf-8")
     (root / args.json_out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
-    print(f"symbols {result['symbols_used']} | bars {result['bars_used']:,} | split {result['split']}")
+    print(f"symbols {result['symbols_used']} | bars {result['bars_used']:,} | "
+          f"train<{result['split']} | sealed>={result['sealed_from']}")
     for h in result["horizons"]:
         key = f"t{h}"
         rows = sorted(
@@ -456,9 +547,16 @@ def main() -> int:
              if r[key]["test"]["balanced_accuracy"] is not None),
             key=lambda x: x[1], reverse=True,
         )[:5]
-        print(f"\nT+{h} top test signals (BA, 95% CI):")
+        print(f"\nT+{h} top validation signals (BA, 95% CI):")
         for name, ba, ci in rows:
             print(f"  {name:<16} {ba:6.2f}%  CI {ci}")
+    sel = result.get("selected")
+    if sel:
+        h = sel.get("train_holm") or {}
+        print(f"\nselected on train (T+{result['primary_horizon']}): {sel['rule']}  "
+              f"holm_p_adj={h.get('p_adj')} significant={h.get('significant')}")
+        print(f"  sealed holdout: BA {sel['sealed']['balanced_accuracy']}% "
+              f"CI {sel['sealed']['ba_wilson95']} n={sel['sealed']['n']:,}")
     print(f"\nwrote {root / args.md_out}")
     return 0
 

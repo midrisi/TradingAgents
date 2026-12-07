@@ -54,6 +54,16 @@ TREND_SKIP = 21
 TREND_SMA = 200
 TREND_MIN_MOVE = 0.20
 TREND_MAX_STALE_DAYS = 7
+# Full-universe walk-forward (2012-2025, T+20, fixed rule): pooled balanced
+# accuracy 52.03% (long 51.92%, short 52.15%). The winning leg flips by period
+# (2012-17: long 53.32% vs short 49.46%; 2018-25: long 51.03% vs short 53.77%),
+# so neither leg is durably superior and the overlay is applied symmetrically.
+# The short-only restriction from the 2024+ slice did not hold across history.
+TREND_LONG_ENABLED = True
+
+# A decision is only actionable for a bounded window; consumers must reject
+# anything past valid_until rather than acting on a stale call.
+DECISION_TTL_DAYS = 5
 
 
 def now() -> str:
@@ -517,20 +527,33 @@ def trend_prior(symbol: str, as_of: str, data_dir: Any = None) -> dict:
 
 
 def apply_trend_overlay(recommendation: str, confidence: str, trend: dict) -> tuple[str, str]:
-    """Downgrade/upgrade a recommendation that fights the validated trend.
+    """Apply the trend signal to the matrix call, symmetrically.
 
-    Buy -> Overweight and Overweight -> Hold on a short trend; Sell ->
-    Underweight and Underweight -> Hold on a long trend. Hold/No view are not
-    touched. High confidence is capped at Medium when a conflict is resolved.
+    A confirmed downtrend moves a bullish call one notch down (Buy -> Overweight,
+    Overweight -> Hold); a confirmed uptrend moves a bearish call one notch up
+    (Underweight -> Hold, Sell -> Underweight). The direction is symmetric
+    because the 2012-2025 walk-forward shows the winning leg flips by period, so
+    no durable one-sided edge exists (TREND_LONG_ENABLED can force short-only).
+    Hold/No view are not touched. High confidence is capped at Medium when a
+    conflict is resolved.
     """
     trend["before"] = recommendation
     trend["confidence_before"] = confidence
+    trend.setdefault("applied", False)
+    trend.setdefault("long_leg_suppressed", False)
     if not trend.get("enabled", True) or not trend.get("available"):
         trend["after"] = recommendation
         trend["confidence_after"] = confidence
         return recommendation, confidence
     stance_num = {"long": 1, "short": -1}.get(trend.get("stance"), 0)
     if stance_num == 0:
+        trend["after"] = recommendation
+        trend["confidence_after"] = confidence
+        return recommendation, confidence
+    if stance_num > 0 and not TREND_LONG_ENABLED:
+        # Audit the suppressed long signal without changing the call.
+        if recommendation in ("Underweight", "Sell"):
+            trend["long_leg_suppressed"] = True
         trend["after"] = recommendation
         trend["confidence_after"] = confidence
         return recommendation, confidence
@@ -554,9 +577,24 @@ def _trend_note(t: dict) -> str:
         return f"unavailable — {t.get('reason', 'no local series')}"
     base = (f"{t['stance']} at {t['bar']} (12-1 {t['mom_12_1']:+.1%}, "
             f"SMA200 {t['sma200']:.2f}, close {t['close']:.2f})")
+    if t.get("long_leg_suppressed"):
+        return base + (
+            f" — long leg disabled by config; {t['before']} unchanged"
+        )
     if t.get("applied"):
         return base + f" — CONFLICT: {t['before']} -> {t['after']}"
     return base + " — no change"
+
+
+def decision_validity(as_of: str, ttl_days: int = DECISION_TTL_DAYS) -> dict:
+    """Calendar validity window for a decision stamped at as_of."""
+    try:
+        d = dt.date.fromisoformat(str(as_of)[:10])
+    except (TypeError, ValueError):
+        return {"as_of": as_of, "ttl_days": ttl_days,
+                "valid_until": None, "error": "unparseable as_of"}
+    return {"as_of": d.isoformat(), "ttl_days": ttl_days,
+            "valid_until": (d + dt.timedelta(days=ttl_days)).isoformat()}
 
 
 def matrix(args: argparse.Namespace) -> int:
@@ -665,6 +703,12 @@ def matrix(args: argparse.Namespace) -> int:
         "coverage": coverage,
         "parsed_views": parsed,
         "prose_only_views": prose_only,
+        "telemetry": {
+            "parse_failures": len(AGENTS) - parsed,
+            "parse_failure_rate": round((len(AGENTS) - parsed) / len(AGENTS), 4),
+            "prose_only_views": prose_only,
+        },
+        "validity": decision_validity(args.as_of, getattr(args, "ttl_days", DECISION_TTL_DAYS)),
         "gate": {
             "passed": gate_passed,
             "reasons": gate_reasons,
@@ -733,6 +777,11 @@ def matrix(args: argparse.Namespace) -> int:
             f"**Spread:** {spread} points between the strongest and weakest scored view  ",
             f"**Gate:** {'PASS' if gate_passed else 'FAIL — ' + '; '.join(gate_reasons)}  ",
             f"**Prose-only views (not scored):** {prose_only}  ",
+            f"**Parse failures:** {len(AGENTS) - parsed}/{len(AGENTS)} agents emitted no "
+            f"structured Stance field  ",
+            f"**Decision validity:** through "
+            f"{decision_validity(args.as_of, getattr(args, 'ttl_days', DECISION_TTL_DAYS))['valid_until']} "
+            f"({getattr(args, 'ttl_days', DECISION_TTL_DAYS)} calendar days after as_of)  ",
             f"**Trend overlay ({TREND_SIGNAL}):** {_trend_note(trend)}",
             "",
             "## Evidence and risk by agent",
@@ -788,8 +837,18 @@ def _git_version(root: Path) -> dict:
         except Exception:
             return ""
     commit = _run("git", "rev-parse", "--short", "HEAD")
-    dirty = bool(_run("git", "status", "--porcelain"))
+    # Untracked artifacts (reports/, caches) must not make every run look dirty.
+    dirty = bool(_run("git", "status", "--porcelain", "--untracked-files=no"))
     return {"commit": commit, "dirty": dirty}
+
+
+def _config_version() -> dict:
+    """Hash the model config actually in effect, so runs are comparable."""
+    import os
+    src = os.environ.get("TRADINGAGENTS_CONFIG_SRC") or os.path.expanduser(
+        "~/.tauric/tradingagents/config.json")
+    path = Path(src)
+    return {"path": str(path), "sha256": _sha256_file(path)}
 
 
 def manifest(args: argparse.Namespace) -> int:
@@ -813,6 +872,8 @@ def manifest(args: argparse.Namespace) -> int:
             "git_commit": version["commit"],
             "git_dirty": version["dirty"],
             "trend_signal": TREND_SIGNAL,
+            "decision_ttl_days": DECISION_TTL_DAYS,
+            "model_config": _config_version(),
             "rules_sha256": rules,
         },
     }
@@ -844,6 +905,8 @@ def main() -> int:
                      help="IN_data directory (default: repository IN_data/)")
     two.add_argument("--no-trend-overlay", dest="trend_overlay", action="store_false",
                      help="disable the deterministic momentum overlay")
+    two.add_argument("--ttl-days", type=int, default=DECISION_TTL_DAYS,
+                     help="decision validity window in calendar days")
     two.set_defaults(func=matrix)
 
     three = sub.add_parser("manifest")

@@ -214,6 +214,8 @@ class TestMatrixGate(unittest.TestCase):
             self.assertFalse(payload["gate"]["passed"])
             self.assertEqual(payload["recommendation"], "No view")
             self.assertEqual(payload["confidence"], "None")
+            self.assertEqual(payload["telemetry"]["parse_failures"], 4)
+            self.assertIsNotNone(payload["validity"]["valid_until"])
 
     def test_full_agreement_passes_gate(self):
         with tempfile.TemporaryDirectory() as td:
@@ -225,6 +227,8 @@ class TestMatrixGate(unittest.TestCase):
             payload = json.loads((d / "m.json").read_text())
             self.assertTrue(payload["gate"]["passed"])
             self.assertEqual(payload["recommendation"], "Overweight")
+            self.assertEqual(payload["telemetry"]["parse_failures"], 0)
+            self.assertEqual(payload["validity"]["valid_until"], "2026-12-11")
 
 
 def _write_series(directory: pathlib.Path, base: str, closes: list[float]) -> str:
@@ -266,9 +270,25 @@ class TestTrendOverlay(unittest.TestCase):
             self.assertTrue(trend["available"], trend)
             self.assertEqual(trend["stance"], "long")
             self.assertTrue(trend["applied"])
-            self.assertEqual(trend["before"], "Underweight")
+            self.assertFalse(trend["long_leg_suppressed"])
             self.assertEqual(payload["recommendation"], "Hold")
             self.assertEqual(payload["confidence"], "Medium")  # capped from High
+
+    def test_long_leg_can_be_disabled(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            data = d / "data"
+            data.mkdir()
+            as_of = _write_series(data, "TRENDUP", [100.0 + i for i in range(300)])
+            self._agents(d, "Underweight")
+            with mock.patch.object(report, "TREND_LONG_ENABLED", False):
+                report.matrix(self._args(d, data, "TRENDUP.NS", as_of))
+            payload = json.loads((d / "m.json").read_text())
+            self.assertFalse(payload["trend_overlay"]["applied"])
+            self.assertTrue(payload["trend_overlay"]["long_leg_suppressed"])
+            self.assertEqual(payload["recommendation"], "Underweight")
+            self.assertEqual(payload["confidence"], "High")
 
     def test_downtrend_downgrades_bullish_call(self):
         with tempfile.TemporaryDirectory() as td:
@@ -333,6 +353,16 @@ class TestTrendOverlay(unittest.TestCase):
             self.assertEqual(payload["recommendation"], "Underweight")
 
 
+class TestDecisionLifecycle(unittest.TestCase):
+    def test_validity_window(self):
+        v = report.decision_validity("2026-12-04")
+        self.assertEqual(v["valid_until"], "2026-12-09")
+        self.assertEqual(v["ttl_days"], report.DECISION_TTL_DAYS)
+
+    def test_validity_rejects_bad_date(self):
+        self.assertIsNone(report.decision_validity("not-a-date")["valid_until"])
+
+
 class TestScoreJournalMath(unittest.TestCase):
     def test_parse_override(self):
         frm, to = journal._parse_override("Hold -> Sell | macro deteriorated")
@@ -355,6 +385,12 @@ class TestScoreJournalMath(unittest.TestCase):
         hz = journal.horizon_moves(series, "2026-12-03")
         self.assertIsNotNone(hz[5])
         self.assertIsNone(hz[20])  # only 14 bars: T+20 has not elapsed
+
+    def test_consistency_metrics(self):
+        m = journal.consistency_metrics({"aligned": 8, "override": 2, "mismatch": 0})
+        self.assertEqual(m["override_rate"], 20.0)
+        self.assertEqual(m["mismatch_rate"], 0.0)
+        self.assertIsNone(journal.consistency_metrics({})["override_rate"])
 
     def test_wilson_ci(self):
         lo, hi = journal.wilson_ci(10, 15)
