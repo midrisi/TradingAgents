@@ -42,6 +42,7 @@ MIN_PARSED = 3          # of 4 agents must emit a structured Stance field
 MIN_COVERAGE = 0.65     # weight coverage of scored views
 MIN_AGREEMENT = 0.50    # share of scored views on the winning side
 MIN_ABS_SCORE = 0.25    # below this the evidence is balanced, not directional
+HOLD_BAND = 0.4          # |weighted score| below this maps to Hold
 
 # Deterministic trend overlay. This is the signal that beat a coin flip in
 # scripts/signal_lab.py: 12-1 momentum confirmed by the 200-day trend, only
@@ -642,12 +643,15 @@ def matrix(args: argparse.Namespace) -> int:
     scores = [row["score"] for row in rows if row["parsed"]]
     spread = max(scores) - min(scores) if scores else 0
     directions = [1 if row["score"] > 0 else -1 if row["score"] < 0 else 0 for row in rows if row["parsed"]]
-    if total > 0:
-        agreement = sum(1 for direction in directions if direction > 0)
-    elif total < 0:
-        agreement = sum(1 for direction in directions if direction < 0)
+    # Agreement must match the recommendation BAND, not the sign of the raw
+    # total: a weak positive total (0.35) is a Hold, so 3 Hold votes agree.
+    if abs(total) < HOLD_BAND:
+        target_dir = 0
+    elif total > 0:
+        target_dir = 1
     else:
-        agreement = sum(1 for direction in directions if direction == 0)
+        target_dir = -1
+    agreement = sum(1 for direction in directions if direction == target_dir)
     agreement_ratio = round(agreement / len(directions), 3) if directions else 0.0
 
     gate_reasons = []
@@ -665,9 +669,9 @@ def matrix(args: argparse.Namespace) -> int:
         recommendation = "Hold"
     elif total >= 1.2:
         recommendation = "Buy"
-    elif total >= 0.4:
+    elif total >= HOLD_BAND:
         recommendation = "Overweight"
-    elif total > -0.4:
+    elif total > -HOLD_BAND:
         recommendation = "Hold"
     elif total > -1.2:
         recommendation = "Underweight"
@@ -707,6 +711,7 @@ def matrix(args: argparse.Namespace) -> int:
             "parse_failures": len(AGENTS) - parsed,
             "parse_failure_rate": round((len(AGENTS) - parsed) / len(AGENTS), 4),
             "prose_only_views": prose_only,
+            "repaired_agents": len(list(out_dir.glob("*.repaired"))),
         },
         "validity": decision_validity(args.as_of, getattr(args, "ttl_days", DECISION_TTL_DAYS)),
         "gate": {
@@ -881,6 +886,24 @@ def manifest(args: argparse.Namespace) -> int:
     return 0
 
 
+def check(args: argparse.Namespace) -> int:
+    """Exit 0 only when the report carries a field-sourced decision.
+
+    Used by the pipeline to decide whether an agent needs the DECISION block
+    repaired: prose-only or schema-missing reports return 1.
+    """
+    dec = decision_from_report(Path(args.file))
+    ok = bool(dec.get("stance")) and dec.get("stance_source") == "field"
+    print(json.dumps({
+        "file": str(args.file),
+        "stance": dec.get("stance"),
+        "confidence": dec.get("confidence"),
+        "source": dec.get("stance_source"),
+        "ok": ok,
+    }))
+    return 0 if ok else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -908,6 +931,10 @@ def main() -> int:
     two.add_argument("--ttl-days", type=int, default=DECISION_TTL_DAYS,
                      help="decision validity window in calendar days")
     two.set_defaults(func=matrix)
+
+    four = sub.add_parser("check")
+    four.add_argument("--file", required=True)
+    four.set_defaults(func=check)
 
     three = sub.add_parser("manifest")
     three.add_argument("--out", required=True)

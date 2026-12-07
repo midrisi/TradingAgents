@@ -60,10 +60,10 @@ if [[ "$SYMBOL" == *.NS ]]; then
 else
   AS_OF="${2:-${AS_OF:-$(date -u +%Y-%m-%d)}}"
 fi
-AGENT_TIMEOUT="${AGENT_TIMEOUT:-30m}"
-FINAL_TIMEOUT="${FINAL_TIMEOUT:-30m}"
+AGENT_TIMEOUT="${AGENT_TIMEOUT:-20m}"
+FINAL_TIMEOUT="${FINAL_TIMEOUT:-15m}"
 REPORT_CHARS="${REPORT_CHARS:-9000}"
-DEEP_TIMEOUT="${DEEP_TIMEOUT:-45m}"
+DEEP_TIMEOUT="${DEEP_TIMEOUT:-10m}"
 RESUME_DIR="${RESUME_DIR:-}"
 ONLY="${ONLY:-}"
 # The final prompt packs every report; the local model reports a 64k window but the
@@ -278,7 +278,10 @@ EOF
 
   echo "[$STAMP] running $label for $SYMBOL as of $AS_OF"
   local code=0
-  node "$ROOT/dist/cli/main.js" -p "$(cat "$prompt_file")" --json \
+  # Hard wall-clock kill: question.time is a soft limit, and a stalled model can
+  # otherwise hang a run for the full budget.
+  timeout --signal=TERM --kill-after=30s "$timeout" \
+    node "$ROOT/dist/cli/main.js" -p "$(cat "$prompt_file")" --json \
     --limit "question.time=$timeout" >"$json" 2>"$err" || code=$?
   STATUS["$prefix"]="$code"
 
@@ -286,6 +289,14 @@ EOF
     --json "$json" --out "$out" --label "$label" --agent "$agent" \
     --symbol "$SYMBOL" --as-of "$AS_OF" --kind agent
   tolerate_cap "$prefix" "$label" "$out" "$code"
+  # The outer orchestrator sometimes paraphrases the brief away and the agent
+  # never emits the DECISION block. Ask the same specialist once for the block
+  # only, then merge it back; no tools, no new analysis.
+  if [[ -s "$out" ]] && ! python3 "$ROOT/scripts/all_agents_report.py" check --file "$out" >/dev/null 2>&1; then
+    echo "[$label] DECISION block missing; attempting repair" >&2
+    REPAIR_TIMEOUT="${REPAIR_TIMEOUT:-2m}" "$ROOT/scripts/repair_report.sh" \
+      "$out" "$SYMBOL" "$AS_OF" "$label" || true
+  fi
   if [[ "$code" -ne 0 && -z "${SOFT[$prefix]:-}" ]]; then
     echo "[$label] exit $code; see $err" >&2
   fi
@@ -297,7 +308,10 @@ run_direct() {
   local json="$OUT/${prefix}.jsonl" out="$OUT/${prefix}.md" err="$OUT/${prefix}.err"
   echo "[$STAMP] running $label directly for $SYMBOL as of $AS_OF"
   local code=0
-  node "$ROOT/dist/cli/main.js" -p "$(cat "$prompt_file")" --json \
+  # Hard wall-clock kill: question.time is a soft limit, and a stalled model can
+  # otherwise hang a run for the full budget.
+  timeout --signal=TERM --kill-after=30s "$timeout" \
+    node "$ROOT/dist/cli/main.js" -p "$(cat "$prompt_file")" --json \
     --limit "question.time=$timeout" >"$json" 2>"$err" || code=$?
   STATUS["$prefix"]="$code"
   python3 "$ROOT/scripts/all_agents_report.py" extract \
@@ -473,7 +487,8 @@ EOF
 
 echo "[$STAMP] writing final synthesis"
 final_code=0
-node "$ROOT/dist/cli/main.js" -p "$(cat "$FINAL_PROMPT")" --json \
+timeout --signal=TERM --kill-after=30s "$FINAL_TIMEOUT" \
+  node "$ROOT/dist/cli/main.js" -p "$(cat "$FINAL_PROMPT")" --json \
   --limit "question.time=$FINAL_TIMEOUT" >"$OUT/05_final.jsonl" 2>"$OUT/05_final.err" || final_code=$?
 STATUS["05_final"]="$final_code"
 python3 "$ROOT/scripts/all_agents_report.py" extract \

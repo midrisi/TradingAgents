@@ -230,6 +230,22 @@ class TestMatrixGate(unittest.TestCase):
             self.assertEqual(payload["telemetry"]["parse_failures"], 0)
             self.assertEqual(payload["validity"]["valid_until"], "2026-12-11")
 
+    def test_hold_band_agreement_uses_band_not_sign(self):
+        # 3 Hold + 1 Overweight -> weighted 0.35, which is the Hold band.
+        # Agreement must count the 3 Holds (75%), not the single positive sign.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md",
+                   "# T\n\n- **Stance**: Overweight\n- **Confidence**: Medium\n")
+            for name in ("02_quant.md", "03_risk.md", "04_macro.md"):
+                _write(d, name,
+                       "# T\n\n- **Stance**: Hold\n- **Confidence**: Medium\n")
+            report.matrix(self._args(d, d))
+            payload = json.loads((d / "m.json").read_text())
+            self.assertTrue(payload["gate"]["passed"], payload["gate"])
+            self.assertAlmostEqual(payload["gate"]["agreement_ratio"], 0.75, places=3)
+            self.assertEqual(payload["recommendation"], "Hold")
+
 
 def _write_series(directory: pathlib.Path, base: str, closes: list[float]) -> str:
     """Write a minimal bhavcopy-shaped CSV; returns the last bar date."""
