@@ -55,7 +55,7 @@ VOL_RE = re.compile(r"realized vol(?:atility)?[^0-9\n]{0,24}(\d{1,3}(?:\.\d+)?)\
 # The trailing lookahead rejects window/session-count phrasing ("last 250 common
 # sessions", "493-session window") that would otherwise parse as a beta value.
 BETA_RE = re.compile(
-    r"\bbeta\b[^0-9\n\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)(?!\d)"
+    r"\bbeta\b[^0-9\n\.\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)(?!\d)"
     r"(?![\s-]*(?:session|sessions|common|day|days|obs|observations|window)\b)"
     r"(?!,\d)",  # (?!) blocks partial-number backtracking ("250" -> "25");
     # the comma guard rejects thousands-separated numbers ("NIFTY 25,921")
@@ -122,7 +122,9 @@ def check_matrix(run_dir: pathlib.Path, findings: list) -> None:
     rows = (payload or {}).get("rows") or []
     recomputed = None
     if rows:
-        recomputed = round(sum(float(r.get("weight", 0)) * float(r.get("score", 0)) for r in rows), 4)
+        # Fail-closed contract: only field-sourced (parsed) views move the total.
+        scored = [r for r in rows if r.get("parsed")]
+        recomputed = round(sum(float(r.get("weight", 0)) * float(r.get("score", 0)) for r in scored), 4)
         stated = payload.get("weighted_score")
         if stated is not None and abs(float(stated) - recomputed) > 0.005:
             findings.append(_find(

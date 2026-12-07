@@ -640,6 +640,22 @@ class TestReportLinter(unittest.TestCase):
                 f["check"] == "final_call_contract" and f["severity"] == "CRITICAL"
                 for f in findings))
 
+    def test_total_excludes_prose_unscored_views(self):
+        # Fail closed: a prose-inferred stance is audit-visible but must never
+        # move the weighted total. 3 field UW (-0.85) + 1 prose OW (excluded).
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name in ("01_equity.md", "02_quant.md", "03_risk.md"):
+                _write(d, name, "# T\n\n- **Stance**: Underweight\n- **Confidence**: Medium\n")
+            _write(d, "04_macro.md", "# T\n\nBottom line: Overweight on cheap multiples.\n")
+            report.matrix(types.SimpleNamespace(
+                dir=str(d), symbol="TEST", as_of="2026-12-06",
+                out_md=str(d / "decision_matrix.md"), out_json=str(d / "decision_matrix.json"),
+                data_dir=None, trend_overlay=True))
+            payload = json.loads((d / "decision_matrix.json").read_text())
+            self.assertAlmostEqual(payload["weighted_score"], -0.85, places=4)
+            self.assertEqual(payload["parsed_views"], 3)
+
     def test_fully_consistent_run_has_no_critical(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
@@ -721,6 +737,16 @@ class TestLinterBetaCheck(unittest.TestCase):
                        "differ only by window-length effect, not a contradiction.\n")
             findings = linter.lint_dir(d, "TEST.NS", "2026-12-06")
             self.assertFalse([f for f in findings if f["check"] == "beta_variance"])
+
+    def test_sentence_boundary_glue_rejected(self):
+        # 'beta. Low 20d vol' — a sentence period must not bridge 'beta' to a
+        # later number (false positive found on the COALINDIA run).
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "03_risk.md", "# T\n\nLow beta. 20d vol is elevated versus 60d.\n")
+            _write(d, "02_quant.md", "# T\n\n- **Stance**: Hold\n\nBeta 0.20 vs the index.\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-07")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"], findings)
 
     def test_non_ns_symbol_skips_beta_check(self):
         with tempfile.TemporaryDirectory() as td:

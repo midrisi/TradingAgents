@@ -668,7 +668,9 @@ def matrix(args: argparse.Namespace) -> int:
                 "parsed": is_parsed,
             }
         )
-    total = round(sum(row["weighted_contribution"] for row in rows), 4)
+    # Fail closed: the weighted total counts only field-sourced (parsed) views.
+    # A prose-inferred stance is shown for audit but never moves the total.
+    total = round(sum(row["weighted_contribution"] for row in rows if row["parsed"]), 4)
     coverage = round(sum(row["weight"] for row in rows if row["parsed"]), 4)
     scores = [row["score"] for row in rows if row["parsed"]]
     spread = max(scores) - min(scores) if scores else 0
