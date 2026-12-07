@@ -30,6 +30,7 @@ backtest = _load("backtest_baseline", ROOT / "scripts" / "backtest_baseline.py")
 score_journal = _load("score_journal", ROOT / "scripts" / "score_journal.py")
 walkforward = _load("walkforward", ROOT / "scripts" / "walkforward.py")
 portfolio = _load("portfolio_backtest", ROOT / "scripts" / "portfolio_backtest.py")
+review_check = _load("review_check", ROOT / "scripts" / "review_check.py")
 
 
 class TestJournalChain(unittest.TestCase):
@@ -458,6 +459,70 @@ class TestPortfolioMath(unittest.TestCase):
         self.assertIn("Long-only", md)
         self.assertIn("LONG-ONLY headline", md)
         self.assertIn("Rule (long signals)", md)
+
+
+class TestReviewAlerts(unittest.TestCase):
+    def _summary(self, **over):
+        base = {
+            "deduped": {"scored": 0, "hits": 0, "hit_rate": None,
+                        "wilson95": None, "small_sample": True},
+            "expectancy": {"horizon": 20, "cost_bps": 20.0,
+                           "overall": {"n": 0, "net_expectancy_pct": None}},
+            "ops": {"parse_failure_rate": 0.0, "mismatch_rate": 0.0},
+            "journals": {},
+        }
+        base.update(over)
+        return base
+
+    def test_clean_is_empty(self):
+        self.assertEqual(review_check.alerts(self._summary()), [])
+
+    def test_small_sample_is_not_an_alert(self):
+        s = self._summary(deduped={"scored": 10, "hit_rate": 30.0,
+                                   "wilson95": [10.0, 60.0]})
+        self.assertEqual(review_check.alerts(s), [])
+
+    def test_weak_edge_alerts(self):
+        s = self._summary(deduped={"scored": 40, "hit_rate": 52.0,
+                                   "wilson95": [41.0, 63.0]})
+        self.assertTrue(any("no proven edge" in x
+                            for x in review_check.alerts(s)))
+
+    def test_negative_expectancy_alerts(self):
+        s = self._summary(expectancy={"horizon": 20, "cost_bps": 20.0,
+                                      "overall": {"n": 12,
+                                                  "net_expectancy_pct": -0.4}})
+        self.assertTrue(any("negative" in x for x in review_check.alerts(s)))
+
+    def test_contract_degradation_alerts(self):
+        s = self._summary(ops={"parse_failure_rate": 40.0, "mismatch_rate": 0.0})
+        self.assertTrue(any("parse-failure" in x
+                            for x in review_check.alerts(s)))
+
+    def test_override_drift_alerts(self):
+        s = self._summary(ops={"parse_failure_rate": 0.0, "mismatch_rate": 30.0})
+        self.assertTrue(any("mismatch" in x for x in review_check.alerts(s)))
+
+    def test_journal_issues_alert(self):
+        s = self._summary(journals={
+            "btc.jsonl": {"entries": 2, "issues": ["hash mismatch at 1"]}})
+        self.assertTrue(any("integrity" in x
+                            for x in review_check.alerts(s)))
+
+    def test_cli_reports_unreadable_scorecard(self):
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "review.json"
+            argv = ["review_check.py",
+                    "--scorecard", str(pathlib.Path(td) / "nope.json"),
+                    "--json-out", str(out)]
+            import contextlib, io
+            with mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = review_check.main()
+            self.assertEqual(rc, 1)
+            payload = json.loads(out.read_text())
+            self.assertIn("could not read", payload["alerts"][0])
 
 
 if __name__ == "__main__":
