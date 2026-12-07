@@ -150,6 +150,25 @@ def stdev(values: list[float]) -> float | None:
     return math.sqrt(var)
 
 
+def hist_var_es(returns: list[float], q: float) -> tuple[float, float] | None:
+    """Historical 1-day VaR and expected shortfall at confidence level q.
+
+    Returns positive loss percentages (var_pct, es_pct) computed on simple
+    returns; None when there are fewer than 20 observations. VaR is the
+    (1-q) empirical quantile of the return distribution; ES is the mean of
+    the worst ceil((1-q)*n) observations.
+    """
+    if len(returns) < 20:
+        return None
+    s = sorted(returns)
+    n = len(s)
+    idx = max(0, int(math.floor((1.0 - q) * n)))
+    var_pct = -s[idx] * 100.0
+    k = max(1, int(math.ceil((1.0 - q) * n)))
+    es_pct = -(sum(s[:k]) / k) * 100.0
+    return var_pct, es_pct
+
+
 def max_drawdown(closes: list[float], dates: list[str]) -> tuple[float, str, float, float, str] | None:
     """Worst peak-to-trough drawdown over the window: (dd%, peak_date, trough%, trough_date)."""
     if not closes:
@@ -448,6 +467,55 @@ def _validate_series(series, as_of, symbol=""):
     return not issues, issues
 
 
+def deterministic_stats_lines(closes: list[float], dates: list[str], ann_days: int) -> list[str]:
+    """Fixed-window statistics block: the single computation authority.
+
+    Vol (20d/60d), historical VaR/ES (95/99), SMA distances and drawdowns are
+    computed once here on fixed windows so every agent quotes identical figures
+    instead of recomputing on private windows.
+    """
+    last_close = closes[-1]
+    all_rets = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))]
+    conv = f"\u221a{ann_days} convention" + (", 365 sessions/year (24/7 asset)" if ann_days == TRADING_DAYS_24_7 else ", 252-session trading year")
+
+    def _ann_vol(sd: float | None) -> str:
+        return f"{sd * math.sqrt(ann_days) * 100.0:.1f}%" if sd is not None else "NO_DATA"
+
+    stat_lines = [
+        "### DETERMINISTIC STATISTICS (fixed windows, pipeline-computed \u2014 quote these figures verbatim; do not recompute them)",
+        (
+            f"- Realized vol (close-to-close simple returns): 20d {_ann_vol(stdev(all_rets[-20:]))}, "
+            f"60d {_ann_vol(stdev(all_rets[-60:]) if len(all_rets) >= 60 else None)} annualized ({conv})"
+        ),
+    ]
+    var95 = hist_var_es(all_rets[-250:], 0.95)
+    var99 = hist_var_es(all_rets[-250:], 0.99)
+    n_obs = min(250, len(all_rets))
+    if var95 is not None and var99 is not None:
+        stat_lines.append(
+            f"- 1-day historical VaR/ES (simple returns, last {n_obs} sessions): "
+            f"VaR95 {var95[0]:.2f}% / ES95 {var95[1]:.2f}%; VaR99 {var99[0]:.2f}% / ES99 {var99[1]:.2f}% "
+            f"(loss vs last close {last_close:.2f})"
+        )
+    sma_parts = []
+    for n_sma in (20, 50, 200):
+        if len(closes) >= n_sma:
+            sma = sum(closes[-n_sma:]) / n_sma
+            sma_parts.append(f"SMA{n_sma} {sma:.2f} (price vs SMA {last_close / sma * 100.0 - 100.0:+.1f}%)")
+    if sma_parts:
+        stat_lines.append("- " + "; ".join(sma_parts))
+    dd90 = max_drawdown(closes[-90:], dates[-90:])
+    if dd90 is not None and dd90[0] < 0:
+        stat_lines.append(
+            f"- 90d max drawdown: {dd90[0]:.1f}% (peak {dd90[2]:.2f} on {dd90[1]} -> trough {dd90[3]:.2f} on {dd90[4]})"
+        )
+    stat_lines.append(
+        "- Quoting rule: any vol/VaR/ES/drawdown/SMA figure in any report must equal these values for the same window; "
+        "if a tool returns a different number, label the window or basis difference explicitly."
+    )
+    return stat_lines
+
+
 def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "reports/facts_cache",
                 fii_csv: str = "") -> str:
     s = symbol.upper()
@@ -537,6 +605,7 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
         lines.append(
             f"1y max drawdown: {dd[0]:.1f}% (peak {dd[2]:.2f} on {dd[1]} -> trough {dd[3]:.2f} on {dd[4]})"
         )
+    lines.extend(deterministic_stats_lines(closes, dates, ann_days))
     lines.append(
         "Use these figures for levels, dates and percentages. Yahoo bars are split/dividend adjusted while "
         "NSE bhav and Coinbase are not; if a tool returns a different value for the same statistic, state the "

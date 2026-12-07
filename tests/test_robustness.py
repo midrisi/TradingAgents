@@ -35,6 +35,7 @@ btc = _load("btc_framework", ROOT / "btc_framework.py")
 gs = _load("gs_framework", ROOT / "gs_framework.py")
 report = _load("all_agents_report", ROOT / "scripts" / "all_agents_report.py")
 facts = _load("market_facts", ROOT / "scripts" / "market_facts.py")
+linter = _load("report_linter", ROOT / "scripts" / "report_linter.py")
 journal = _load("score_journal", ROOT / "scripts" / "score_journal.py")
 
 
@@ -545,6 +546,108 @@ class TestMatrixTotalRow(unittest.TestCase):
             # A markdown row | a | b | yields len(cells) == pipes - 1 for both.
             self.assertEqual(total.count("|"), header.count("|"),
                              f"Total row misaligned:\n{header}\n{total}")
+
+
+class TestDeterministicStats(unittest.TestCase):
+    def test_hist_var_es_known_series(self):
+        # 44 obs: five -5% prints, twenty -1%, nineteen +1%.
+        returns = [0.01] * 19 + [-0.05] * 5 + [-0.01] * 20
+        var95, es95 = facts.hist_var_es(returns, 0.95)
+        self.assertAlmostEqual(var95, 5.0, places=6)
+        self.assertAlmostEqual(es95, 5.0, places=6)
+        var99, es99 = facts.hist_var_es(returns, 0.99)
+        self.assertAlmostEqual(var99, 5.0, places=6)
+        self.assertAlmostEqual(es99, 5.0, places=6)
+
+    def test_hist_var_es_guard(self):
+        self.assertIsNone(facts.hist_var_es([0.01] * 19, 0.95))
+
+    def test_deterministic_section_contents(self):
+        closes = [100.0 + (i % 7) * 0.5 for i in range(300)]
+        dates = [(dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(300)]
+        text = "\n".join(facts.deterministic_stats_lines(closes, dates, 252))
+        self.assertIn("DETERMINISTIC STATISTICS", text)
+        self.assertIn("Realized vol", text)
+        self.assertIn("VaR95", text)
+        self.assertIn("SMA200", text)
+        self.assertIn("90d max drawdown", text)
+        self.assertIn("Quoting rule", text)
+
+
+class TestRecommendationBand(unittest.TestCase):
+    def test_band_mapping(self):
+        self.assertEqual(report.recommendation_band(0.0, True), "Hold")
+        self.assertEqual(report.recommendation_band(0.24, True), "Hold")
+        self.assertEqual(report.recommendation_band(0.4, True), "Overweight")
+        self.assertEqual(report.recommendation_band(-0.4, True), "Underweight")
+        self.assertEqual(report.recommendation_band(1.2, True), "Buy")
+        self.assertEqual(report.recommendation_band(-1.2, True), "Sell")
+        self.assertEqual(report.recommendation_band(9.9, False), "No view")
+
+    def test_linter_uses_same_band_as_matrix(self):
+        # The linter's band check must agree with the matrix builder by
+        # construction: a correctly banded payload produces no matrix_math finding.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name in ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md"):
+                _write(d, name, "# T\n\n- **Stance**: Underweight\n- **Confidence**: Medium\n")
+            report.matrix(types.SimpleNamespace(
+                dir=str(d), symbol="TEST", as_of="2026-12-06",
+                out_md=str(d / "decision_matrix.md"), out_json=str(d / "decision_matrix.json"),
+                data_dir=None, trend_overlay=True))
+            findings = linter.lint_dir(d, "TEST", "2026-12-06")
+            self.assertFalse([f for f in findings if f["check"] == "matrix_math" and f["severity"] == "CRITICAL"], findings)
+
+
+class TestReportLinter(unittest.TestCase):
+    def _matrix_run(self, d: pathlib.Path, stance: str = "Underweight"):
+        for name in ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md"):
+            _write(d, name, f"# T\n\n- **Stance**: {stance}\n- **Confidence**: Medium\n")
+        report.matrix(types.SimpleNamespace(
+            dir=str(d), symbol="TEST", as_of="2026-12-06",
+            out_md=str(d / "decision_matrix.md"), out_json=str(d / "decision_matrix.json"),
+            data_dir=None, trend_overlay=True))
+
+    def test_placeholder_leak_is_critical(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md", "# T\n\nFacts: $FACTS and gaps $DATA_GAPS\n")
+            findings = linter.lint_dir(d, "BTCUSD", None)
+            self.assertTrue(any(
+                f["check"] == "placeholder_leak" and f["severity"] == "CRITICAL"
+                for f in findings))
+
+    def test_matrix_math_mismatch_is_critical(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            self._matrix_run(d)
+            payload = json.loads((d / "decision_matrix.json").read_text())
+            payload["weighted_score"] = 9.99  # corrupt the stated total
+            (d / "decision_matrix.json").write_text(json.dumps(payload))
+            findings = linter.lint_dir(d, "TEST", "2026-12-06")
+            self.assertTrue(any(
+                f["check"] == "matrix_math" and f["severity"] == "CRITICAL"
+                for f in findings))
+
+    def test_final_call_contract_violation_is_critical(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            self._matrix_run(d)  # recommendation Underweight
+            _write(d, "05_final.md",
+                   "# T\n\n### FINAL CALL\nRating: Overweight\nConfidence: Medium\nOverride: none\n")
+            findings = linter.lint_dir(d, "TEST", "2026-12-06")
+            self.assertTrue(any(
+                f["check"] == "final_call_contract" and f["severity"] == "CRITICAL"
+                for f in findings))
+
+    def test_fully_consistent_run_has_no_critical(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            self._matrix_run(d)
+            _write(d, "05_final.md",
+                   "# T\n\n### FINAL CALL\nRating: Underweight\nConfidence: Medium\nOverride: none\n")
+            findings = linter.lint_dir(d, "TEST", "2026-12-06")
+            self.assertEqual([f for f in findings if f["severity"] == "CRITICAL"], [])
 
 
 if __name__ == "__main__":

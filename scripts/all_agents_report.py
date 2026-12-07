@@ -44,6 +44,27 @@ MIN_AGREEMENT = 0.50    # share of scored views on the winning side
 MIN_ABS_SCORE = 0.25    # below this the evidence is balanced, not directional
 HOLD_BAND = 0.4          # |weighted score| below this maps to Hold
 
+
+def recommendation_band(total: float, gate_passed: bool) -> str:
+    """Map a weighted total to its recommendation band.
+
+    Single source of truth: scripts/report_linter.py imports this so the
+    matrix builder and the linter can never disagree about band mapping.
+    """
+    if not gate_passed:
+        return "No view"
+    if abs(total) < MIN_ABS_SCORE:
+        return "Hold"
+    if total >= 1.2:
+        return "Buy"
+    if total >= HOLD_BAND:
+        return "Overweight"
+    if total > -HOLD_BAND:
+        return "Hold"
+    if total > -1.2:
+        return "Underweight"
+    return "Sell"
+
 # Deterministic trend overlay. This is the signal that beat a coin flip in
 # scripts/signal_lab.py: 12-1 momentum confirmed by the 200-day trend, only
 # when the 12-month move exceeds 20%. It is applied only where a local NSE
@@ -672,20 +693,7 @@ def matrix(args: argparse.Namespace) -> int:
         gate_reasons.append(f"agreement {agreement_ratio:.0%} < {MIN_AGREEMENT:.0%}")
     gate_passed = not gate_reasons
 
-    if not gate_passed:
-        recommendation = "No view"
-    elif abs(total) < MIN_ABS_SCORE:
-        recommendation = "Hold"
-    elif total >= 1.2:
-        recommendation = "Buy"
-    elif total >= HOLD_BAND:
-        recommendation = "Overweight"
-    elif total > -HOLD_BAND:
-        recommendation = "Hold"
-    elif total > -1.2:
-        recommendation = "Underweight"
-    else:
-        recommendation = "Sell"
+    recommendation = recommendation_band(total, gate_passed)
 
     if not gate_passed:
         confidence = "None"

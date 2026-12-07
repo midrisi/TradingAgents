@@ -540,6 +540,18 @@ python3 "$ROOT/scripts/all_agents_report.py" manifest \
   --out "$OUT/manifest.json" --symbol "$SYMBOL" --as-of "$AS_OF" \
   --root "$ROOT" --dir "$OUT" --model "$MODEL" --status "$status_json"
 
+# Post-generation report lint: placeholder leaks, matrix arithmetic, cross-section
+# variance, foreign boilerplate, FINAL CALL contract. CRITICAL findings never fail
+# the run (evidence must survive for review) but are printed loudly.
+LINT_CRITICAL=0
+if python3 "$ROOT/scripts/report_linter.py" --dir "$OUT" --symbol "$SYMBOL" --as-of "$AS_OF" \
+    --out-md "$OUT/lint_report.md" --out-json "$OUT/lint_report.json"; then
+  :
+else
+  LINT_CRITICAL=1
+fi
+[[ "$LINT_CRITICAL" -eq 0 ]] || echo "LINT: CRITICAL findings in $OUT — see $OUT/lint_report.md" >&2
+
 REPORT="$OUT/consolidated_report.md"
 {
   cat <<EOF
