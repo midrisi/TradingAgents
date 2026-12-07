@@ -649,6 +649,23 @@ class TestReportLinter(unittest.TestCase):
             findings = linter.lint_dir(d, "TEST", "2026-12-06")
             self.assertEqual([f for f in findings if f["severity"] == "CRITICAL"], [])
 
+    def test_positive_total_row_parses(self):
+        # The matrix builder formats a positive total as **+0.70**; the linter's
+        # Total-row parser must accept the leading '+' (regression: it didn't).
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md", "# T\n\n- **Stance**: Buy\n- **Confidence**: Medium\n")
+            for name in ("02_quant.md", "03_risk.md", "04_macro.md"):
+                _write(d, name, "# T\n\n- **Stance**: Hold\n- **Confidence**: Medium\n")
+            report.matrix(types.SimpleNamespace(
+                dir=str(d), symbol="TEST", as_of="2026-12-06",
+                out_md=str(d / "decision_matrix.md"), out_json=str(d / "decision_matrix.json"),
+                data_dir=None, trend_overlay=True))
+            payload = json.loads((d / "decision_matrix.json").read_text())
+            self.assertEqual(payload["weighted_score"], 0.7)
+            findings = linter.lint_dir(d, "TEST", "2026-12-06")
+            self.assertFalse([f for f in findings if f["check"] == "matrix_math"], findings)
+
 
 class TestBetaVsBenchmark(unittest.TestCase):
     def _series(self, mult: float, n: int = 60):
@@ -712,6 +729,51 @@ class TestLinterBetaCheck(unittest.TestCase):
             _write(d, "03_risk.md", "# T\n\nBeta is -0.01.\n")
             findings = linter.lint_dir(d, "BTCUSD", None)
             self.assertFalse([f for f in findings if f["check"] == "beta_variance"])
+
+    def test_window_counts_are_not_betas(self):
+        # "last 250 common sessions" must not parse as a beta value (the facts
+        # line quotes the window count; regression from the live ONGC run).
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name in ("01_equity.md", "02_quant.md", "05_final.md"):
+                _write(d, name, "# T\n\nBeta vs ^NSEI: -0.01; correlation -0.01 (last 250 common sessions)\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-04")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"], findings)
+
+    def test_backtracking_cannot_split_a_window_count(self):
+        # "over 250 sessions" previously backtracked to capture "25"; the
+        # full-numeric-run guard must force the whole number to be consumed
+        # (and rejected) rather than partially captured.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "04_macro.md", "# T\n\n- Beta vs ^NSEI over 250 sessions is -0.01 (corr -0.01)\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-04")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"], findings)
+
+    def test_thousands_separated_numbers_are_not_betas(self):
+        # "NIFTY 25,921" after the word beta must not parse as beta=25 (regression
+        # from the live ONGC macro file).
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "04_macro.md", "# T\n\nNot on the Indian market beta — index strength (NIFTY 25,921 on 2026-12-07) will not lift it.\n")
+            _write(d, "02_quant.md", "# T\n\nbeta of 0.43 vs the index\n")
+            _write(d, "03_risk.md", "# T\n\nbeta of -0.01 vs NSE\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-04")
+            beta_findings = [f for f in findings if f["check"] == "beta_variance"]
+            # 0.43 vs -0.01 is a real 0.44 spread -> exactly one WARN, never 25.00
+            self.assertTrue(beta_findings)
+            self.assertNotIn("25.00", beta_findings[0]["message"])
+
+    def test_unreconciled_spread_still_warns_with_window_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md", "# T\n\nBeta vs ^NSEI: -0.01 (last 250 common sessions)\n")
+            _write(d, "02_quant.md", "# T\n\nbeta of 0.43 vs the index\n")
+            _write(d, "05_final.md", "# T\n\nbeta ~0\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-04")
+            self.assertTrue(any(
+                f["check"] == "beta_variance" and f["severity"] == "WARN"
+                for f in findings))
 
 
 if __name__ == "__main__":

@@ -656,8 +656,9 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
                 beta, corr, n_obs_beta = got
                 corr_txt = f"; correlation {corr:.2f}" if corr is not None else ""
                 beta_line = (
-                    f"- Beta vs ^NSEI (last {n_obs_beta} common sessions, daily simple returns, date-aligned): "
-                    f"{beta:.2f}{corr_txt} (asset basis: NSE bhav unadjusted; benchmark: Yahoo adjusted — quote this figure)"
+                    f"- Beta vs ^NSEI: {beta:.2f}{corr_txt} "
+                    f"(last {n_obs_beta} common sessions, daily simple returns, date-aligned; "
+                    f"asset basis: NSE bhav unadjusted, benchmark: Yahoo adjusted — quote this figure)"
                 )
             else:
                 beta_line = "- Beta vs ^NSEI: NO_DATA_AVAILABLE (fewer than 30 aligned sessions)"

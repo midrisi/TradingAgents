@@ -52,7 +52,15 @@ VOL_RE = re.compile(r"realized vol(?:atility)?[^0-9\n]{0,24}(\d{1,3}(?:\.\d+)?)\
 # Glue excludes "[" (citation markers like "[5]"); the lookbehind rejects
 # numbers glued to letters (index names like NIFTY50). Real beta mentions
 # carry a separator: "beta (0.43)", "beta ~0", "beta is -0.01", "beta = **0.43**".
-BETA_RE = re.compile(r"\bbeta\b[^0-9\n\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)", re.IGNORECASE)
+# The trailing lookahead rejects window/session-count phrasing ("last 250 common
+# sessions", "493-session window") that would otherwise parse as a beta value.
+BETA_RE = re.compile(
+    r"\bbeta\b[^0-9\n\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)(?!\d)"
+    r"(?![\s-]*(?:session|sessions|common|day|days|obs|observations|window)\b)"
+    r"(?!,\d)",  # (?!) blocks partial-number backtracking ("250" -> "25");
+    # the comma guard rejects thousands-separated numbers ("NIFTY 25,921")
+    re.IGNORECASE,
+)
 RSI_RE = re.compile(r"RSI(?:\(14\)|14)?[^0-9\n]{0,12}(\d{1,2}(?:\.\d+)?)", re.IGNORECASE)
 RECON_MARKERS = (
     "timestamp noise", "basis difference", "window-length effect",
@@ -94,7 +102,7 @@ def check_placeholders(run_dir: pathlib.Path, findings: list) -> None:
 def _md_total_row(text: str) -> float | None:
     for line in text.splitlines():
         if "**Total**" in line:
-            nums = re.findall(r"\*\*(-?\d+(?:\.\d+)?)\*\*", line)
+            nums = re.findall(r"\*\*([+-]?\d+(?:\.\d+)?)\*\*", line)
             # The Total row carries the weighted score as its last bold number.
             if nums:
                 return float(nums[-1])
