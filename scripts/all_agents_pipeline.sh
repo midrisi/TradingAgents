@@ -229,6 +229,10 @@ Key risk: one sentence
 Data gaps: $DATA_GAPS
 EOF
 )"
+# The quoted heredoc above keeps "$DATA_GAPS" literal inside DECISION_CONTRACT;
+# bash does not re-expand variables inside substituted values, so every agent
+# would otherwise see the placeholder verbatim and echo it into its report.
+DECISION_CONTRACT="${DECISION_CONTRACT//\$DATA_GAPS/$DATA_GAPS}"
 
 STOP_RULE="Do not ask clarifying questions. After the final tool result, answer directly. Do not call any more tools. Do not update plans, notes or decisions."
 
@@ -342,7 +346,7 @@ run_direct() {
 
 if [[ -z "$RESUME_DIR" || -n "$ONLY" ]] && should_run 01_equity; then
   run_one "01_equity" "equity" "Equity Research" "$AGENT_TIMEOUT" \
-    "Analyze $SYMBOL fundamentals, statements, filings, company news, profile, estimates, valuation and comps as of $AS_OF. Prefer filed statements for historical facts and label third-party current context as such. Identify the business quality, earnings quality, valuation, catalyst and the one objection that matters most.$PRICE_HINT"
+    "Analyze $SYMBOL fundamentals, statements, filings, company news, profile, estimates, valuation and comps as of $AS_OF. Prefer filed statements for historical facts and label third-party current context as such. Identify the business quality, earnings quality, valuation, catalyst and the one objection that matters most.$PRICE_HINT $FACTS"
 fi
 if [[ -z "$RESUME_DIR" || -n "$ONLY" ]] && should_run 02_quant; then
   run_one "02_quant" "quant" "Quant Research" "$AGENT_TIMEOUT" \
@@ -459,6 +463,7 @@ Rules:
 - End with one conclusive decision. Do not offer "want me to" options, do not propose follow-up work as if undecided, and do not leave the rating open.
 - Cover: investment summary, business and results, valuation including DCF, technicals, risks and scenarios, macro/sector context, data gaps, and a final rating with horizon.
 - Mark unavailable data NO_DATA_AVAILABLE. Never fabricate. For "A vs B" percentages use B as the base. Never read a percent as a price.
+- When two specialist sessions report different values for the same statistic (different window lengths, baselines or capture timestamps), reconcile them explicitly as a window/timestamp difference rather than letting them stand side by side. Label every tail statistic (VaR/ES) with its observation count, and label every news or prediction-market figure as secondary-feed context.
 - Describe policy events the way the market has priced them: cite prediction-market odds with their dates; do not treat a fully priced decision as an unknown or surprise.
 - The verified market facts block below was computed from raw data by the pipeline. Use it for levels, dates and percentages. If a tool you call disagrees, state the basis difference (adjusted vs unadjusted) explicitly; never silently contradict it.
 
