@@ -49,6 +49,10 @@ PLACEHOLDER_RE = re.compile(
     r"BENCH_NOTE|RISK_HINT|Q3_CONTEXT|STOP_RULE|DECISION_CONTRACT|LINT_BANNER_LINE)\b"
 )
 VOL_RE = re.compile(r"realized vol(?:atility)?[^0-9\n]{0,24}(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE)
+# Glue excludes "[" (citation markers like "[5]"); the lookbehind rejects
+# numbers glued to letters (index names like NIFTY50). Real beta mentions
+# carry a separator: "beta (0.43)", "beta ~0", "beta is -0.01", "beta = **0.43**".
+BETA_RE = re.compile(r"\bbeta\b[^0-9\n\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)", re.IGNORECASE)
 RSI_RE = re.compile(r"RSI(?:\(14\)|14)?[^0-9\n]{0,12}(\d{1,2}(?:\.\d+)?)", re.IGNORECASE)
 RECON_MARKERS = (
     "timestamp noise", "basis difference", "window-length effect",
@@ -57,6 +61,8 @@ RECON_MARKERS = (
 )
 CONTAMINATION = ("ONGC", "NIFTY", "SEBI", "bhavcopy", "Rs crore", "Reliance", "USD/INR")
 VOL_SPREAD_WARN_PP = 1.5
+BETA_SPREAD_WARN = 0.15      # beta values differing by more than this across specialists
+BETA_RECON_RADIUS = 300      # chars around a beta mention that must carry a reconciliation marker
 RSI_SPREAD_WARN = 2.0
 SKIP_FILES = ("lint_report.md",)
 
@@ -67,7 +73,8 @@ def _find(check: str, severity: str, file: str, message: str) -> dict:
 
 def _report_files(run_dir: pathlib.Path) -> list[pathlib.Path]:
     return sorted(p for p in run_dir.glob("*.md")
-                  if not p.name.endswith(".original") and p.name not in SKIP_FILES)
+                  if not p.name.endswith(".original") and not p.name.endswith(".repair.raw.md")
+                  and p.name not in SKIP_FILES)
 
 
 def check_placeholders(run_dir: pathlib.Path, findings: list) -> None:
@@ -135,6 +142,49 @@ def check_matrix(run_dir: pathlib.Path, findings: list) -> None:
                 ))
     elif payload is not None:
         findings.append(_find("matrix_math", "WARN", md_path.name, "decision_matrix.md missing but json present"))
+
+
+def check_beta(run_dir: pathlib.Path, findings: list, symbol: str | None) -> None:
+    """Beta quoted by different specialists must be reconciled, locally.
+
+    Only .NS runs have a benchmark (^NSEI); the pipeline policy forbids index
+    beta for crypto/metals, so other classes are skipped. A finding requires
+    both a material spread across files AND at least one file whose beta
+    mention lacks a nearby reconciliation marker — proximity, not a global
+    marker, because markers for other statistics must not mask an unreconciled
+    beta (the ONGC 2026-12-04 failure mode).
+    """
+    if not symbol or not symbol.upper().endswith(".NS"):
+        return
+    texts: dict[str, str] = {}
+    for path in _report_files(run_dir):
+        if path.name.startswith(("01_", "02_", "03_", "04_", "05_")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if BETA_RE.search(text):
+                texts[path.name] = text
+    if len(texts) < 2:
+        return
+    vals = [float(m) for text in texts.values() for m in BETA_RE.findall(text)]
+    if not vals or max(vals) - min(vals) <= BETA_SPREAD_WARN:
+        return
+    unreconciled = []
+    for name, text in texts.items():
+        low = text.lower()
+        reconciled = False
+        for match in BETA_RE.finditer(text):
+            window = low[max(0, match.start() - BETA_RECON_RADIUS): match.end() + BETA_RECON_RADIUS]
+            if any(marker in window for marker in RECON_MARKERS):
+                reconciled = True
+                break
+        if not reconciled:
+            unreconciled.append(name)
+    if unreconciled:
+        findings.append(_find(
+            "beta_variance", "WARN", ", ".join(sorted(unreconciled)),
+            f"beta quoted across {max(vals) - min(vals):.2f} spread "
+            f"({min(vals):.2f}..{max(vals):.2f}) with no local reconciliation marker in: "
+            f"{', '.join(sorted(unreconciled))}",
+        ))
 
 
 def check_variance(run_dir: pathlib.Path, findings: list) -> None:
@@ -243,6 +293,7 @@ def lint_dir(run_dir: pathlib.Path, symbol: str | None = None, as_of: str | None
     check_placeholders(run_dir, findings)
     check_matrix(run_dir, findings)
     check_variance(run_dir, findings)
+    check_beta(run_dir, findings, symbol)
     check_contamination(run_dir, findings, symbol)
     check_final_call(run_dir, findings)
     check_partial_bar(run_dir, findings, symbol, as_of)

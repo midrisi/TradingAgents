@@ -169,6 +169,42 @@ def hist_var_es(returns: list[float], q: float) -> tuple[float, float] | None:
     return var_pct, es_pct
 
 
+def _daily_returns(closes: list[float], dates: list[str]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for i in range(1, len(closes)):
+        if closes[i - 1]:
+            out[dates[i]] = closes[i] / closes[i - 1] - 1.0
+    return out
+
+
+def beta_vs_benchmark(closes: list[float], dates: list[str],
+                      bench_closes: list[float], bench_dates: list[str],
+                      window: int = 250) -> tuple[float, float | None, int] | None:
+    """Beta and correlation of daily simple returns against a benchmark.
+
+    Date-aligned inner join of the two return series; the last `window` common
+    sessions are used. Returns (beta, correlation, n_sessions), or None when
+    fewer than 30 aligned observations exist or the benchmark variance is zero.
+    """
+    ar = _daily_returns(closes, dates)
+    br = _daily_returns(bench_closes, bench_dates)
+    common = sorted(set(ar) & set(br))[-window:]
+    if len(common) < 30:
+        return None
+    xs = [br[d] for d in common]
+    ys = [ar[d] for d in common]
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx == 0:
+        return None
+    beta = cov / vx
+    corr = cov / math.sqrt(vx * vy) if vy else None
+    return beta, corr, n
+
+
 def max_drawdown(closes: list[float], dates: list[str]) -> tuple[float, str, float, float, str] | None:
     """Worst peak-to-trough drawdown over the window: (dd%, peak_date, trough%, trough_date)."""
     if not closes:
@@ -467,7 +503,8 @@ def _validate_series(series, as_of, symbol=""):
     return not issues, issues
 
 
-def deterministic_stats_lines(closes: list[float], dates: list[str], ann_days: int) -> list[str]:
+def deterministic_stats_lines(closes: list[float], dates: list[str], ann_days: int,
+                              beta_line: str | None = None) -> list[str]:
     """Fixed-window statistics block: the single computation authority.
 
     Vol (20d/60d), historical VaR/ES (95/99), SMA distances and drawdowns are
@@ -509,8 +546,10 @@ def deterministic_stats_lines(closes: list[float], dates: list[str], ann_days: i
         stat_lines.append(
             f"- 90d max drawdown: {dd90[0]:.1f}% (peak {dd90[2]:.2f} on {dd90[1]} -> trough {dd90[3]:.2f} on {dd90[4]})"
         )
+    if beta_line:
+        stat_lines.append(beta_line)
     stat_lines.append(
-        "- Quoting rule: any vol/VaR/ES/drawdown/SMA figure in any report must equal these values for the same window; "
+        "- Quoting rule: any vol/VaR/ES/drawdown/SMA/beta figure in any report must equal these values for the same window; "
         "if a tool returns a different number, label the window or basis difference explicitly."
     )
     return stat_lines
@@ -605,7 +644,26 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
         lines.append(
             f"1y max drawdown: {dd[0]:.1f}% (peak {dd[2]:.2f} on {dd[1]} -> trough {dd[3]:.2f} on {dd[4]})"
         )
-    lines.extend(deterministic_stats_lines(closes, dates, ann_days))
+    beta_line = None
+    if s.endswith(".NS"):
+        # Pipeline policy: index beta is only meaningful for NSE listings
+        # (BENCH_NOTE forbids it for crypto/metals), so only this class gets one.
+        try:
+            bench, _ = yahoo_series("^NSEI", as_of)
+            got = beta_vs_benchmark(closes, dates,
+                                    [c for _, c, _ in bench], [d for d, _, _ in bench])
+            if got is not None:
+                beta, corr, n_obs_beta = got
+                corr_txt = f"; correlation {corr:.2f}" if corr is not None else ""
+                beta_line = (
+                    f"- Beta vs ^NSEI (last {n_obs_beta} common sessions, daily simple returns, date-aligned): "
+                    f"{beta:.2f}{corr_txt} (asset basis: NSE bhav unadjusted; benchmark: Yahoo adjusted — quote this figure)"
+                )
+            else:
+                beta_line = "- Beta vs ^NSEI: NO_DATA_AVAILABLE (fewer than 30 aligned sessions)"
+        except Exception as exc:
+            beta_line = f"- Beta vs ^NSEI: NO_DATA_AVAILABLE (benchmark fetch failed: {str(exc)[:60]})"
+    lines.extend(deterministic_stats_lines(closes, dates, ann_days, beta_line=beta_line))
     lines.append(
         "Use these figures for levels, dates and percentages. Yahoo bars are split/dividend adjusted while "
         "NSE bhav and Coinbase are not; if a tool returns a different value for the same statistic, state the "

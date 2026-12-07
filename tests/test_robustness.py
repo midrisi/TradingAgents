@@ -650,5 +650,69 @@ class TestReportLinter(unittest.TestCase):
             self.assertEqual([f for f in findings if f["severity"] == "CRITICAL"], [])
 
 
+class TestBetaVsBenchmark(unittest.TestCase):
+    def _series(self, mult: float, n: int = 60):
+        dates = [(dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(n)]
+        bench = [100.0]
+        for i in range(1, n):
+            bench.append(bench[-1] * (1 + 0.01 * ((-1) ** i)))
+        asset = [100.0]
+        for i in range(1, n):
+            asset.append(asset[-1] * (1 + mult * 0.01 * ((-1) ** i)))
+        return dates, asset, bench
+
+    def test_exact_beta_two(self):
+        dates, asset, bench = self._series(2.0)
+        got = facts.beta_vs_benchmark(asset, dates, bench, dates)
+        self.assertIsNotNone(got)
+        beta, corr, n = got
+        self.assertAlmostEqual(beta, 2.0, places=6)
+        self.assertAlmostEqual(corr, 1.0, places=6)
+        self.assertEqual(n, 59)
+
+    def test_guard_short_history(self):
+        dates, asset, bench = self._series(1.0, n=10)
+        self.assertIsNone(facts.beta_vs_benchmark(asset, dates, bench, dates))
+
+    def test_beta_line_in_deterministic_section(self):
+        dates, asset, bench = self._series(1.0)
+        beta, corr, n = facts.beta_vs_benchmark(asset, dates, bench, dates)
+        line = (f"- Beta vs ^NSEI (last {n} common sessions, daily simple returns, "
+                f"date-aligned): {beta:.2f}; correlation {corr:.2f} (quote this figure)")
+        text = "\n".join(facts.deterministic_stats_lines(asset, dates, 252, beta_line=line))
+        self.assertIn("Beta vs ^NSEI", text)
+        self.assertIn("beta figure in any report must equal", text)
+
+
+class TestLinterBetaCheck(unittest.TestCase):
+    def test_unreconciled_beta_spread_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "02_quant.md", "# T\n\nBeta against ^NSEI is 0.43 (R2 0.058).\n")
+            _write(d, "03_risk.md", "# T\n\nRisk sees a beta of -0.01 vs the index.\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-06")
+            self.assertTrue(any(
+                f["check"] == "beta_variance" and f["severity"] == "WARN"
+                for f in findings))
+
+    def test_locally_reconciled_beta_does_not_warn(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "02_quant.md", "# T\n\nBeta against ^NSEI is 0.43 on a 493-session window; "
+                       "the risk figure uses a shorter window — basis difference, not a contradiction.\n")
+            _write(d, "03_risk.md", "# T\n\nRisk sees a beta of -0.01 on the last 250 sessions; "
+                       "differ only by window-length effect, not a contradiction.\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-06")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"])
+
+    def test_non_ns_symbol_skips_beta_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "02_quant.md", "# T\n\nBeta is 0.43.\n")
+            _write(d, "03_risk.md", "# T\n\nBeta is -0.01.\n")
+            findings = linter.lint_dir(d, "BTCUSD", None)
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
