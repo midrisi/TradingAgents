@@ -415,6 +415,26 @@ class TestScoreJournalMath(unittest.TestCase):
         self.assertIsNone(journal.wilson_ci(0, 0))
 
 
+class TestFinalConfidence(unittest.TestCase):
+    def test_no_view_forces_none(self):
+        text = "### FINAL CALL\nRating: No view\nConfidence: Low\nHorizon: x\n"
+        out, changed = report.constrain_final_text(text)
+        self.assertTrue(changed)
+        self.assertIn("Confidence: None", out)
+        self.assertNotIn("Confidence: Low", out)
+
+    def test_other_rating_unchanged(self):
+        text = "Rating: Hold\nConfidence: Medium\n"
+        out, changed = report.constrain_final_text(text)
+        self.assertFalse(changed)
+        self.assertEqual(out, text)
+
+    def test_no_view_already_none(self):
+        text = "Rating: No view\nConfidence: None\n"
+        out, changed = report.constrain_final_text(text)
+        self.assertFalse(changed)
+
+
 class TestSeriesValidation(unittest.TestCase):
     def test_duplicate_dates(self):
         ok, issues = facts._validate_series(

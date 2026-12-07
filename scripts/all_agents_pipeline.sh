@@ -475,7 +475,7 @@ End with this exact block:
 
 ### FINAL CALL
 Rating: Buy, Overweight, Hold, Underweight, Sell or No view
-Confidence: High, Medium or Low
+Confidence: High, Medium or Low (must be None when Rating is No view)
 Horizon: the decision horizon
 Rationale: one or two sentences
 Override: none, or <matrix recommendation> -> <rating> | <one-sentence reason>
@@ -496,6 +496,7 @@ python3 "$ROOT/scripts/all_agents_report.py" extract \
   --label "Portfolio lead synthesis" --agent "" \
   --symbol "$SYMBOL" --as-of "$AS_OF" --kind final
 tolerate_cap "05_final" "Portfolio lead synthesis" "$OUT/05_final.md" "$final_code"
+python3 "$ROOT/scripts/all_agents_report.py" constrain-final --file "$OUT/05_final.md" >/dev/null 2>&1 || true
 if [[ "$final_code" -ne 0 && -z "${SOFT[05_final]:-}" ]]; then
   echo "[Portfolio lead synthesis] exit $final_code; see $OUT/05_final.err" >&2
 fi

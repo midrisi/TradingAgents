@@ -904,6 +904,47 @@ def check(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def constrain_final_text(text: str) -> tuple[str, bool]:
+    """Force Confidence: None when the final rating is No view.
+
+    A No view is an abstention; carrying a Low/Medium confidence implies a
+    conviction the call does not have and confuses downstream auditing.
+    """
+    lines = text.splitlines()
+    rating = None
+    for ln in lines:
+        m = re.match(r"^\s*Rating:\s*(.+?)\s*$", ln, re.IGNORECASE)
+        if m:
+            rating = m.group(1).strip()
+            break
+    if (rating or "").strip().lower() != "no view":
+        return text, False
+    changed = False
+    for i, ln in enumerate(lines):
+        m = re.match(r"^(\s*Confidence:\s*)(.*)$", ln, re.IGNORECASE)
+        if m:
+            if m.group(2).strip().lower() != "none":
+                lines[i] = m.group(1) + "None"
+                changed = True
+            break
+    if not changed:
+        return text, False
+    out = "\n".join(lines)
+    if text.endswith("\n"):
+        out += "\n"
+    return out, True
+
+
+def constrain_final(args: argparse.Namespace) -> int:
+    p = Path(args.file)
+    text = p.read_text(encoding="utf-8")
+    new, changed = constrain_final_text(text)
+    if changed:
+        p.write_text(new, encoding="utf-8")
+    print(json.dumps({"file": str(p), "changed": changed}))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -935,6 +976,10 @@ def main() -> int:
     four = sub.add_parser("check")
     four.add_argument("--file", required=True)
     four.set_defaults(func=check)
+
+    five = sub.add_parser("constrain-final")
+    five.add_argument("--file", required=True)
+    five.set_defaults(func=constrain_final)
 
     three = sub.add_parser("manifest")
     three.add_argument("--out", required=True)
