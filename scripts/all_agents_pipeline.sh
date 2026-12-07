@@ -32,11 +32,27 @@ case "$SYMBOL" in
 esac
 # Consistent data-gaps text for all reports (Equity, Risk, Macro, Final).
 # This list is the authoritative gap list; each agent appends its own context.
-DATA_GAPS="No SEC filings (Indian issuer, not SEC registrant);
+# It must match the symbol class: an Indian issuer has no SEC filings, but a
+# spot metal or crypto pair is not a registrant at all.
+case "$SYMBOL" in
+  BTCUSD*)
+    DATA_GAPS="No issuer financial statements (crypto spot is not a registrant);
+ETF flow and holdings figures are third-party news aggregates, not primary filings;
+no filed earnings calendar exists for the spot asset"
+    ;;
+  XAUUSD*|XAGUSD*)
+    DATA_GAPS="No issuer financial statements (spot metal is not a registrant);
+no filed earnings calendar or consensus forward EPS exists for the spot metal;
+official-sector and ETF flow figures come from news aggregates unless cited to a primary source"
+    ;;
+  *)
+    DATA_GAPS="No SEC filings (Indian issuer, not SEC registrant);
 Historical statements are third-party (Screener) consolidated tables, not audited
 Forward P/E, PEG and analyst EPS estimates come from Yahoo where coverage exists (often 1-2 analysts; treat as indicative, not consensus-grade)
 Production figures from Screener summary, not filed XBRL line items
 Quarterly tax-rate and margin swings suggest one-off items not broken out by third-party tables"
+    ;;
+esac
 
 # The as-of date must be the latest session with published prices, never a literal.
 # Prefer the symbol's own bhav file, then RELIANCE, then any file in the NSE directory.
@@ -159,7 +175,7 @@ name: equity
 label: Equity Research
 description: Company fundamentals, statements, filings, estimates, valuation and company news.
 tier: quick
-tools: [quote, profile, estimates, comps, statements, corporate_actions, filings, filing_section, news, article]
+tools: [quote, price_history, profile, estimates, comps, statements, corporate_actions, filings, filing_section, news, article]
 steps: 14
 ---
 You are Equity Research on a research team. Answer only from cited tool results. Quote anchors the current market price; profile, estimates and comps give current context; statements and filings give filed history. Every figure carries its source and period. statements returns the quarterly income statement and annual balance sheet and cash flow from Screener's consolidated tables without needing Moneycontrol; call it before saying statements are unavailable. Label Screener, Tickertape, Moneycontrol and similar values as third-party current context, not audited filings. Use calc for exact ratios when it is available and mark every inference. Do not fill gaps with guesses: write DATA_UNAVAILABLE or NO_DATA_AVAILABLE. Start your answer with the DECISION block supplied in the brief; fill it in before the report. Then give the evidence, end with the strongest case, the valuation read and the one objection that matters most.
@@ -198,7 +214,7 @@ tier: quick
 tools: [quote, profile, price_history, news, article, prediction_markets]
 steps: 12
 ---
-You are Macro Strategy on a research team. Turn the observable backdrop into a view of the sector and the stock. If macro_series or markets tools are not offered, say DATA_UNAVAILABLE instead of recalling figures. Use dated news and articles for policy, demand, supply and official statements; use quote and price_history for levels and paths; use prediction markets only as prices of odds, never as forecasts. Call profile once for the macro block: it returns Brent and WTI spot (EIA), USD/INR (ECB), the domestic gas-price regime, the RBI policy rates, India's 10-year benchmark yield and the deferred crude contract a year out. State each with its date, and say whether crude is in contango or backwardation against spot. Use those levels with their dates, and label spot versus futures. For Indian oil and gas, use Brent, WTI, USD/INR and the gas-price regime when the tools return them. Mark every inference and gap. Start your answer with the DECISION block supplied in the brief; fill it in before the report. Then give the dated evidence, end with the backdrop that helps, the one that hurts and the catalyst to watch.
+You are Macro Strategy on a research team. Turn the observable backdrop into a view of the sector and the instrument under analysis. If macro_series or markets tools are not offered, say DATA_UNAVAILABLE instead of recalling figures. Use dated news and articles for policy, demand, supply and official statements; use quote and price_history for levels and paths; use prediction markets only as prices of odds, never as forecasts. Call profile once for the macro block, then use ONLY the series relevant to the symbol under analysis and ignore the rest: for Indian oil-and-gas issuers use Brent, WTI, USD/INR and the domestic gas-price regime; for gold and silver use US real yields, the dollar and Fed policy; for crypto use US rates, liquidity conditions and regulation. State each figure with its date and label spot versus futures. Describe policy moves the market has already priced as priced: cite prediction-market odds with their dates and name what is in the price rather than treating a fully priced decision as an unknown. Mark every inference and gap. Start your answer with the DECISION block supplied in the brief; fill it in before the report. Then give the dated evidence, end with the backdrop that helps, the one that hurts and the catalyst to watch.
 AGENT
 
 DECISION_CONTRACT="$(cat <<'EOF'
@@ -337,8 +353,14 @@ if [[ -z "$RESUME_DIR" || -n "$ONLY" ]] && should_run 03_risk; then
     "Assess downside risk, drawdown, VaR, volatility, beta, liquidity and balance-sheet risk for $SYMBOL as of $AS_OF. For Indian listings, use current debt and interest context when filings are stale and label the source. State what would invalidate the thesis.$PRICE_HINT $FACTS$BENCH_NOTE"
 fi
 if [[ -z "$RESUME_DIR" || -n "$ONLY" ]] && should_run 04_macro; then
+  MACRO_FOCUS="Assess macro and sector conditions affecting $SYMBOL as of $AS_OF: rates, FX, commodities, policy, sector cycle and demand/supply. Use only the macro series relevant to the symbol under analysis; ignore unrelated regional or sector material."
+  case "$SYMBOL" in
+    *.NS) MACRO_FOCUS="$MACRO_FOCUS For Indian issuers, use Brent, WTI, USD/INR and the domestic gas-price regime when available; label spot versus futures and third-party context." ;;
+    BTCUSD*) MACRO_FOCUS="$MACRO_FOCUS For crypto, the backdrop is US rates, the dollar, liquidity conditions and regulation; a fully priced Fed decision is priced, not a surprise." ;;
+    XAUUSD*|XAGUSD*) MACRO_FOCUS="$MACRO_FOCUS For metals, the backdrop is US real yields, the dollar and Fed policy; a fully priced Fed decision is priced, not a surprise." ;;
+  esac
   run_one "04_macro" "macro" "Macro Strategy" "$AGENT_TIMEOUT" \
-    "Assess macro and sector conditions affecting $SYMBOL as of $AS_OF: rates, FX, commodities, policy, sector cycle and demand/supply. For ONGC and Indian oil and gas, use Brent, WTI, USD/INR and the domestic gas-price regime when available; label spot versus futures and third-party context.$PRICE_HINT $FACTS"
+    "$MACRO_FOCUS$PRICE_HINT $FACTS"
 else
   echo "[$STAMP] resume: keeping existing specialist reports and matrix"
 fi
@@ -437,6 +459,7 @@ Rules:
 - End with one conclusive decision. Do not offer "want me to" options, do not propose follow-up work as if undecided, and do not leave the rating open.
 - Cover: investment summary, business and results, valuation including DCF, technicals, risks and scenarios, macro/sector context, data gaps, and a final rating with horizon.
 - Mark unavailable data NO_DATA_AVAILABLE. Never fabricate. For "A vs B" percentages use B as the base. Never read a percent as a price.
+- Describe policy events the way the market has priced them: cite prediction-market odds with their dates; do not treat a fully priced decision as an unknown or surprise.
 - The verified market facts block below was computed from raw data by the pipeline. Use it for levels, dates and percentages. If a tool you call disagrees, state the basis difference (adjusted vs unadjusted) explicitly; never silently contradict it.
 
 The weighted decision matrix is:
@@ -465,6 +488,7 @@ EOF
   for item in "06_q3_yoy.md:Q3 filing verification" "07_risk_tail.md:Risk deep dive" "08_dcf.md:DCF valuation" "09_gs_framework.md:Gold/Silver framework (deterministic)" "10_btc_framework.md:BTC/USD framework (deterministic)"; do
     file="${item%%:*}"
     name="${item##*:}"
+    [[ -f "$OUT/$file" ]] || continue
     printf '\n<<<%s>>>\n' "$name"
     head -c "$FINAL_CHARS" "$OUT/$file" 2>/dev/null || printf 'NO_DATA_AVAILABLE\n'
     printf '\n<<<end %s>>>\n' "$name"

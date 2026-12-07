@@ -780,7 +780,7 @@ def matrix(args: argparse.Namespace) -> int:
         )
     lines.extend(
         [
-            f"| **Total** | **100%** | **{recommendation}** | | **{confidence}** | "
+            f"| **Total** | **100%** | **{recommendation}** | | | **{confidence}** | "
             f"**{total:+.2f}** | |",
             "",
             f"**Weighted score:** `{total:+.2f}`  ",

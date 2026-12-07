@@ -28,6 +28,14 @@ import time
 
 YAHOO = {"XAUUSD": "GC=F", "XAGUSD": "SI=F"}
 TRADING_DAYS = 252
+# 24/7 assets (crypto) settle 365 sessions per calendar year; equities and
+# futures-linked series use the 252-trading-day convention.
+TRADING_DAYS_24_7 = 365
+
+
+def annual_days(symbol: str) -> int:
+    """Sessions per year used to annualize volatility for a symbol class."""
+    return TRADING_DAYS_24_7 if symbol.upper().startswith("BTCUSD") else TRADING_DAYS
 
 
 def curl(url: str) -> str:
@@ -443,6 +451,7 @@ def _validate_series(series, as_of, symbol=""):
 def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "reports/facts_cache",
                 fii_csv: str = "") -> str:
     s = symbol.upper()
+    ann_days = annual_days(s)
     if not fii_csv:
         fii_csv = os.environ.get("FII_DII_CSV", DEFAULT_FII_CSV)
     os.makedirs(cache_dir, exist_ok=True)
@@ -463,8 +472,8 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
     dates = [d for d, _, _ in series]
     closes = [c for _, c, _ in series]
     vols = [v for _, _, v in series]
-    window = closes[-TRADING_DAYS:]
-    window_dates = dates[-TRADING_DAYS:]
+    window = closes[-ann_days:]
+    window_dates = dates[-ann_days:]
 
     status_line = f"FACTS_STATUS: {'OK' if facts_ok else 'DEGRADED'}"
     if facts_issues:
@@ -479,10 +488,23 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
     chg = (last_close / prev_close - 1.0) * 100.0 if prev_close else 0.0
     vol20 = vols[-20:]
     avg_vol = sum(vol20) / len(vol20) if vol20 else 0.0
-    lines.append(
-        f"Latest close: {last_close:.2f} on {dates[-1]} (prev {prev_close:.2f}, day change {chg:+.2f}%); "
-        f"volume {vols[-1]:,.0f} vs 20d avg {avg_vol:,.0f}"
-    )
+    # The as-of bar for non-NSE symbols is today's UTC session: for 24/7 crypto it
+    # is still forming at generation time, and futures-linked sessions have not
+    # closed. Only an NSE bhav as-of date is a complete close.
+    today_utc = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    partial_bar = dates[-1] == as_of == today_utc and not s.endswith(".NS")
+    if partial_bar:
+        pct_of_avg = (vols[-1] / avg_vol * 100.0) if avg_vol else 0.0
+        lines.append(
+            f"Latest print (intraday; session incomplete at generation): {last_close:.2f} on {dates[-1]} "
+            f"(prev close {prev_close:.2f}, change {chg:+.2f}%); volume {vols[-1]:,.0f} is a partial-session "
+            f"count (~{pct_of_avg:.0f}% of the 20d average at generation time), not a settlement volume"
+        )
+    else:
+        lines.append(
+            f"Latest close: {last_close:.2f} on {dates[-1]} (prev {prev_close:.2f}, day change {chg:+.2f}%); "
+            f"volume {vols[-1]:,.0f} vs 20d avg {avg_vol:,.0f}"
+        )
     hi = max(window)
     lo = min(window)
     hi_date = window_dates[window.index(hi)]
@@ -497,11 +519,15 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
             line += f", SMA200 {sma200:.2f}; {cross}"
         lines.append(line)
     rets = [closes[i] / closes[i - 1] - 1.0 for i in range(max(1, len(closes) - 20), len(closes))]
-    vol20_ann = (stdev(rets[-20:]) or 0.0) * math.sqrt(TRADING_DAYS) * 100.0
+    vol20_ann = (stdev(rets[-20:]) or 0.0) * math.sqrt(ann_days) * 100.0
     rsi = wilder_rsi(closes)
     mfi = mfi14(closes, vols)
     dd = max_drawdown(window, window_dates)
-    risk_line = f"Risk: 20d realized vol {vol20_ann:.1f}% annualized"
+    risk_line = (
+        f"Risk: 20d realized vol {vol20_ann:.1f}% annualized "
+        f"(\u221a{ann_days} convention for "
+        f"{'24/7 asset: 365 sessions/year' if ann_days == TRADING_DAYS_24_7 else 'trading-day year: 252 sessions/year'})"
+    )
     if rsi is not None:
         risk_line += f"; RSI14 (Wilder) {rsi:.1f}"
     if mfi is not None:

@@ -345,6 +345,17 @@ class TestTrendOverlay(unittest.TestCase):
             self.assertFalse(payload["trend_overlay"]["applied"])
             self.assertEqual(payload["recommendation"], "Overweight")
 
+    def test_non_nse_symbol_is_not_applicable(self):
+        with tempfile.TemporaryDirectory() as td:
+            prior = report.trend_prior("BTCUSD", "2026-12-06", td)
+            self.assertFalse(prior["available"])
+            self.assertFalse(prior["applicable"])
+            self.assertIn("not applicable", prior["reason"])
+            self.assertEqual(report._trend_note(prior),
+                             "not applicable (non-NSE symbol)")
+            nse = report.trend_prior("MISSING.NS", "2026-12-06", td)
+            self.assertIn("unavailable", report._trend_note(nse))
+
     def test_stale_series_is_unavailable(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
@@ -485,6 +496,55 @@ class TestDecimalMoney(unittest.TestCase):
                             {"price": 46.0, "src": "t", "fetched_at": _now_iso()},
                             {})
         self.assertTrue(q["checks"]["ratio_sane"])
+
+
+class TestAnnualizationConvention(unittest.TestCase):
+    """24/7 crypto must annualize with 365 sessions/year, not 252."""
+
+    def test_btc_uses_365(self):
+        self.assertEqual(facts.annual_days("BTCUSD"), 365)
+        self.assertEqual(facts.annual_days("btcusd"), 365)
+
+    def test_equities_and_metals_use_252(self):
+        self.assertEqual(facts.annual_days("RELIANCE.NS"), 252)
+        self.assertEqual(facts.annual_days("XAUUSD"), 252)
+        self.assertEqual(facts.annual_days("XAGUSD"), 252)
+
+    def test_btc_vol_factor_is_larger(self):
+        # sqrt(365) > sqrt(252): the crypto convention must not understate vol
+        self.assertGreater(facts.math.sqrt(facts.TRADING_DAYS_24_7),
+                           facts.math.sqrt(facts.TRADING_DAYS))
+
+
+class TestMatrixTotalRow(unittest.TestCase):
+    """The Total row must have the same column count as the header."""
+
+    def _args(self, d: pathlib.Path, tmp: pathlib.Path):
+        return types.SimpleNamespace(
+            dir=str(d), symbol="TEST", as_of="2026-12-06",
+            out_md=str(tmp / "m.md"), out_json=str(tmp / "m.json"),
+            data_dir=None, trend_overlay=True,
+        )
+
+    def test_total_row_aligns_with_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name in ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md"):
+                _write(d, name,
+                       "# T\n\n- **Stance**: Underweight\n- **Confidence**: Medium\n")
+            report.matrix(self._args(d, d))
+            md = (d / "m.md").read_text()
+            header = total = None
+            for line in md.splitlines():
+                if line.startswith("| Agent | Weight |"):
+                    header = line
+                elif line.startswith("| **Total**"):
+                    total = line
+            self.assertIsNotNone(header, "matrix header row missing")
+            self.assertIsNotNone(total, "matrix Total row missing")
+            # A markdown row | a | b | yields len(cells) == pipes - 1 for both.
+            self.assertEqual(total.count("|"), header.count("|"),
+                             f"Total row misaligned:\n{header}\n{total}")
 
 
 if __name__ == "__main__":
