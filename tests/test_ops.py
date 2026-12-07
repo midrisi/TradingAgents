@@ -29,6 +29,7 @@ signal_lab = _load("signal_lab", ROOT / "scripts" / "signal_lab.py")
 backtest = _load("backtest_baseline", ROOT / "scripts" / "backtest_baseline.py")
 score_journal = _load("score_journal", ROOT / "scripts" / "score_journal.py")
 walkforward = _load("walkforward", ROOT / "scripts" / "walkforward.py")
+portfolio = _load("portfolio_backtest", ROOT / "scripts" / "portfolio_backtest.py")
 
 
 class TestJournalChain(unittest.TestCase):
@@ -320,6 +321,121 @@ class TestWalkForward(unittest.TestCase):
             self.assertIn("Stability verdict", md)
             self.assertIn("| Flag |", md)
             self.assertIn("clean", md)
+
+
+class TestPortfolioMath(unittest.TestCase):
+    def test_spearman_perfect_and_inverse(self):
+        self.assertAlmostEqual(portfolio.spearman([1, 2, 3, 4], [10, 20, 30, 40]), 1.0)
+        self.assertAlmostEqual(portfolio.spearman([1, 2, 3, 4], [40, 30, 20, 10]), -1.0)
+        self.assertIsNone(portfolio.spearman([1, 1, 1], [1, 2, 3]))
+
+    def test_metrics_cost_and_drawdown(self):
+        m = portfolio.metrics([0.01, -0.02, 0.03], 20)
+        self.assertEqual(m["periods"], 3)
+        self.assertLess(m["max_dd_pct"], 0)
+        self.assertGreater(m["cum_pct"], 0)
+        self.assertIsNotNone(m["sharpe"])
+
+    def test_metrics_empty(self):
+        m = portfolio.metrics([], 20)
+        self.assertEqual(m["periods"], 0)
+        self.assertIsNone(m["sharpe"])
+        self.assertIsNone(m["ann_pct"])
+
+    def test_signal_value_needs_history(self):
+        self.assertIsNone(portfolio.signal_value([100.0] * 10, 5))
+        closes = [100.0] * 253 + [120.0]
+        self.assertAlmostEqual(portfolio.signal_value(closes, 252), 0.0)
+
+    def test_select_files_even_spaced(self):
+        paths = [pathlib.Path(f"{i:02d}.csv") for i in range(10)]
+        picked = portfolio.select_files(paths, 3)
+        self.assertEqual(len(picked), 3)
+        self.assertEqual(picked[0].name, "00.csv")
+        self.assertNotEqual(picked[1].name, "01.csv")
+
+    def test_dollar_volume_median(self):
+        closes = [10.0, 10.0, 10.0, 10.0, 10.0]
+        vols = [1.0, 2.0, 3.0, 4.0, 5.0]
+        self.assertEqual(portfolio.dollar_volume(closes, vols, 4, window=5), 30.0)
+        self.assertIsNone(portfolio.dollar_volume(closes, [], 4))
+
+    def test_load_volumes_reads_column_9(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "X.csv"
+            p.write_text(
+                "date,symbol,series,open,high,low,close,last,prev_close,volume\n"
+                "2020-01-01,X,EQ,1,1,1,10,10,9,500\n", encoding="utf-8")
+            self.assertEqual(portfolio.load_volumes(p), {"2020-01-01": 500.0})
+
+    def test_liquidity_top_keeps_most_liquid(self):
+        import datetime as _dt
+        start = _dt.date(2020, 1, 1)
+        dates = [(start + _dt.timedelta(days=i)).isoformat() for i in range(320)]
+        universe = []
+        for k in range(40):
+            closes = [100.0 + i * 0.1 for i in range(320)]
+            universe.append({
+                "symbol": f"S{k}", "dates": dates, "closes": closes,
+                "rule": [1] * 320, "bad": [False] * 320,
+                "volumes": [1000.0 * (k + 1)] * 320,
+                "index": {d: i for i, d in enumerate(dates)},
+            })
+        periods, _cost, _dropped, illiquid = portfolio.run(
+            universe, dates, 2020, 2021, 20, 20.0, 20, liquidity_top=35)
+        self.assertTrue(periods)
+        self.assertTrue(all(p["names"] == 35 for p in periods))
+        self.assertEqual(illiquid, 5 * len(periods))
+
+    def test_render_contains_sections(self):
+        periods = [{"date": "2020-01-02", "year": 2020, "names": 50, "ic": 0.05,
+                    "decile_gross": 0.01, "decile_net": 0.006, "rule_gross": 0.008,
+                    "rule_net": 0.004, "n_long": 5, "n_short": 5}]
+        md = portfolio.render_markdown(periods, 20, 2012, 2025, 20,
+                                       "mom_12_1_trend_thr20")
+        self.assertIn("Information coefficient", md)
+        self.assertIn("Decile long-short", md)
+        self.assertIn("Rule book", md)
+
+    def test_long_only_excess_and_borrow(self):
+        import datetime as _dt
+        start = _dt.date(2020, 1, 1)
+        dates = [(start + _dt.timedelta(days=i)).isoformat() for i in range(320)]
+        universe = []
+        for k in range(40):
+            closes = [100.0 + i * 0.1 for i in range(320)]
+            universe.append({
+                "symbol": f"S{k}", "dates": dates, "closes": closes,
+                "rule": [1] * 320, "bad": [False] * 320,
+                "volumes": [1000.0] * 320,
+                "index": {d: i for i, d in enumerate(dates)},
+            })
+        p0, *_ = portfolio.run(universe, dates, 2020, 2021, 20, 20.0, 20,
+                               borrow_bps=0.0)
+        p1, *_ = portfolio.run(universe, dates, 2020, 2021, 20, 20.0, 20,
+                               borrow_bps=1000.0)
+        self.assertTrue(p0 and p1)
+        # all names identical -> long book has zero excess vs the universe
+        self.assertAlmostEqual(p0[0]["decile_long_excess"], 0.0, places=9)
+        # borrow cost must hit the long-short book only
+        expected = 1000.0 / 10000.0 * 20 / 252.0
+        self.assertAlmostEqual(p0[0]["decile_net"] - p1[0]["decile_net"],
+                               expected, places=9)
+
+    def test_render_long_only_section(self):
+        periods = [{"date": "2020-01-02", "year": 2020, "names": 50, "ic": 0.05,
+                    "decile_gross": 0.01, "decile_net": 0.006, "rule_gross": 0.008,
+                    "rule_net": 0.004, "n_long": 5, "n_short": 5,
+                    "decile_long": 0.02, "decile_long_excess": 0.01,
+                    "decile_long_net": 0.005, "rule_long": 0.02,
+                    "rule_long_excess": 0.01, "rule_long_net": 0.005,
+                    "universe_fwd": 0.01}]
+        md = portfolio.render_markdown(periods, 20, 2012, 2025, 20,
+                                       "mom_12_1_trend_thr20",
+                                       borrow_bps=500, long_only=True)
+        self.assertIn("Long-only", md)
+        self.assertIn("LONG-ONLY headline", md)
+        self.assertIn("Rule (long signals)", md)
 
 
 if __name__ == "__main__":
