@@ -447,6 +447,7 @@ def trend_prior(symbol: str, as_of: str, data_dir: Any = None) -> dict:
     out = {
         "enabled": True,
         "available": False,
+        "applicable": True,
         "signal": TREND_SIGNAL,
         "stance": "neutral",
         "reason": "",
@@ -461,7 +462,13 @@ def trend_prior(symbol: str, as_of: str, data_dir: Any = None) -> dict:
         "confidence_after": None,
     }
     if not path.exists():
-        out["reason"] = f"no local series ({path.name})"
+        # The overlay is an NSE-equity rule. For a crypto/commodity symbol there
+        # is no bhavcopy series by design; say so instead of implying missing data.
+        if str(symbol).upper().endswith(".NS"):
+            out["reason"] = f"no local series ({path.name})"
+        else:
+            out["applicable"] = False
+            out["reason"] = "not applicable (non-NSE symbol)"
         return out
 
     rows: list[tuple[str, float]] = []
@@ -574,6 +581,8 @@ def apply_trend_overlay(recommendation: str, confidence: str, trend: dict) -> tu
 def _trend_note(t: dict) -> str:
     if not t.get("enabled", True):
         return "disabled"
+    if not t.get("applicable", True):
+        return t.get("reason", "not applicable (non-NSE symbol)")
     if not t.get("available"):
         return f"unavailable — {t.get('reason', 'no local series')}"
     base = (f"{t['stance']} at {t['bar']} (12-1 {t['mom_12_1']:+.1%}, "

@@ -200,7 +200,9 @@ def get_macro():
     # -- real yield level + direction ----------------------------------------
     if nom and be:
         be_map = dict(be)
-        real = [(d, v - be_map[d]) for d, v in nom if d in be_map]
+        # Round the two displayed inputs before subtracting so the printed
+        # arithmetic reconciles (5.08 - 2.11 = 2.97) instead of 2.95 from raw values.
+        real = [(d, round(v, 2) - round(be_map[d], 2)) for d, v in nom if d in be_map]
         if len(real) >= 3:
             m["real_yield"] = real[-1][1]
             m["real_date"] = real[-1][0]
