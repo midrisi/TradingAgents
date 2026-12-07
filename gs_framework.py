@@ -206,6 +206,12 @@ def get_macro():
         if len(real) >= 3:
             m["real_yield"] = real[-1][1]
             m["real_date"] = real[-1][0]
+            # The real yield is only defined on dates where BOTH series print;
+            # record the pairing so the display can never imply that the latest
+            # nominal and latest breakeven prints share a date when they do not.
+            nom_map = dict(nom)
+            m["real_pair"] = (real[-1][0], round(nom_map[real[-1][0]], 2),
+                              round(be_map[real[-1][0]], 2))
             m["real_dir"] = series_dir(real, deadband=REAL_DEADBAND)
             m["real_src"] = "FRED DGS10 - T10YIE"
     elif nom:
@@ -444,7 +450,15 @@ def main():
         d, v = macro["breakeven"]
         print(f"  10Y breakeven : {v:.2f}%  ({d}, {macro.get('breakeven_src', 'FRED')})")
     if macro.get("real_yield") is not None:
-        print(f"  10Y real yield: {macro['real_yield']:.2f}%  (nominal - breakeven)")
+        pair = macro.get("real_pair")
+        be = macro.get("breakeven")
+        if pair and be and pair[0] != be[0]:
+            pd, nv, bv = pair
+            print(f"  10Y real yield: {macro['real_yield']:.2f}%  "
+                  f"(paired on {pd}: nominal {nv:.2f} - breakeven {bv:.2f}; "
+                  f"latest breakeven print is dated {be[0]}, not {pd})")
+        else:
+            print(f"  10Y real yield: {macro['real_yield']:.2f}%  (nominal - breakeven)")
     if macro.get("real_dir"):
         print(f"  real-yield dir: {macro['real_dir'].upper()}  "
               f"(vs {LOOKBACK} trading days ago, {macro.get('real_src', '')})")
