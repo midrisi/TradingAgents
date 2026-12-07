@@ -23,6 +23,7 @@ assumption, and no borrow/shortability/impact constraints are modelled.
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import math
@@ -174,6 +175,87 @@ def _mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
+# ----------------------------------------------------- turnover / benchmark
+
+def _turnover(current, previous):
+    """Fraction of an equal-weight book replaced (0..1); first period -> 1."""
+    if previous is None:
+        return 1.0
+    if not current:
+        return 0.0
+    return len(current.symmetric_difference(previous)) / (2.0 * len(current))
+
+
+def load_benchmark(path):
+    """Load a (date, close) CSV; returns (close_by_date, sorted_dates)."""
+    close = {}
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.reader(f):
+            if len(row) < 2:
+                continue
+            d = str(row[0])[:10]
+            try:
+                c = float(row[1])
+            except ValueError:
+                continue
+            if c > 0:
+                close[d] = c
+    return close, sorted(close)
+
+
+def _bench_close(close, dates, target):
+    i = bisect.bisect_right(dates, target) - 1
+    return close[dates[i]] if i >= 0 else None
+
+
+def bench_return(close, dates, start, end):
+    a = _bench_close(close, dates, start)
+    b = _bench_close(close, dates, end)
+    if a is None or b is None or a <= 0:
+        return None
+    return b / a - 1.0
+
+
+def _corr(a, b):
+    if len(a) < 2:
+        return 0.0
+    ma, mb = _mean(a), _mean(b)
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 0 or vb <= 0:
+        return 0.0
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5
+
+
+def bench_stats(port, bench, horizon=HORIZON):
+    """Alpha/beta/IR of portfolio absolute returns vs the benchmark."""
+    pairs = [(p, b) for p, b in zip(port, bench) if p is not None and b is not None]
+    if len(pairs) < 3:
+        return None
+    ps = [p for p, _ in pairs]
+    bs = [b for _, b in pairs]
+    mp, mb = _mean(ps), _mean(bs)
+    var = sum((b - mb) ** 2 for b in bs) / len(bs)
+    cov = sum((p - mp) * (b - mb) for p, b in pairs) / len(pairs)
+    beta = cov / var if var > 0 else None
+    alpha = mp - (beta * mb if beta is not None else 0.0)
+    ppy = 252.0 / horizon
+    ex = [p - b for p, b in pairs]
+    me = _mean(ex)
+    sd = (sum((e - me) ** 2 for e in ex) / len(ex)) ** 0.5
+    return {
+        "periods": len(pairs),
+        "beta": round(beta, 3) if beta is not None else None,
+        "alpha_ann_pct": round(alpha * ppy * 100, 2),
+        "tracking_error_ann_pct": round(sd * (ppy ** 0.5) * 100, 2),
+        "info_ratio": round(me / sd * (ppy ** 0.5), 2) if sd > 0 else None,
+        "corr": round(_corr(ps, bs), 3),
+        "port_ann_pct": round(mp * ppy * 100, 2),
+        "bench_ann_pct": round(mb * ppy * 100, 2),
+        "excess_ann_pct": round(me * ppy * 100, 2),
+    }
+
+
 def ic_stats(ics):
     ics = [v for v in ics if v is not None]
     n = len(ics)
@@ -233,15 +315,17 @@ def load_universe(data_dir, limit, min_bars):
 
 
 def run(universe, calendar, start_year, end_year, horizon, cost_bps, step,
-        liquidity_top=0, borrow_bps=0.0):
-    roundtrip = cost_bps / 10000.0          # one round trip, one leg
-    cost_rate = 2.0 * roundtrip             # long + short legs
+        liquidity_top=0, borrow_bps=0.0, benchmark=None):
+    one_way = cost_bps / 10000.0
+    cost_rate = 2.0 * one_way             # long + short legs, full turnover
     borrow_period = borrow_bps / 10000.0 * horizon / 252.0
+    bclose, bdates = benchmark if benchmark else ({}, [])
     rebalance = [d for d in calendar
                  if start_year <= int(d[:4]) <= end_year][::step]
     periods = []
     dropped = 0
     illiquid = 0
+    prev_dec = prev_rule = None
     for day in rebalance:
         rows = []
         for s in universe:
@@ -261,56 +345,85 @@ def run(universe, calendar, start_year, end_year, horizon, cost_bps, step,
                 continue
             fwd = s["closes"][idx + horizon] / s["closes"][idx] - 1.0
             liq = dollar_volume(s["closes"], s.get("volumes") or [], idx)
-            rows.append((v, fwd, s["rule"][idx], liq))
+            rows.append((s["symbol"], v, fwd, s["rule"][idx], liq,
+                         s["dates"][idx + horizon]))
         if liquidity_top:
-            liquid = [r for r in rows if r[3] is not None]
-            liquid.sort(key=lambda r: r[3], reverse=True)
+            liquid = [r for r in rows if r[4] is not None]
+            liquid.sort(key=lambda r: r[4], reverse=True)
             kept = liquid[:liquidity_top]
             illiquid += len(rows) - len(kept)
             rows = kept
         if len(rows) < MIN_NAMES:
             continue
 
-        sigs = [r[0] for r in rows]
-        fwds = [r[1] for r in rows]
-        rules = [r[2] for r in rows]
+        syms = [r[0] for r in rows]
+        sigs = [r[1] for r in rows]
+        fwds = [r[2] for r in rows]
+        rules = [r[3] for r in rows]
         order = sorted(range(len(sigs)), key=lambda i: sigs[i])
         k = max(3, len(order) // 10)
-        bottom = [fwds[i] for i in order[:k]]
-        top = [fwds[i] for i in order[-k:]]
-        decile_gross = _mean(top) - _mean(bottom)
+        top_i = order[-k:]
+        bottom_i = order[:k]
+        decile_gross = _mean([fwds[i] for i in top_i]) - _mean([fwds[i] for i in bottom_i])
 
-        longs = [fwds[i] for i, r in enumerate(rules) if r > 0]
-        shorts = [fwds[i] for i, r in enumerate(rules) if r < 0]
-        rule_gross = (_mean(longs) - _mean(shorts)) if (longs and shorts) else None
+        long_i = [i for i, r in enumerate(rules) if r > 0]
+        short_i = [i for i, r in enumerate(rules) if r < 0]
+        rule_gross = (_mean([fwds[i] for i in long_i])
+                      - _mean([fwds[i] for i in short_i])) if (long_i and short_i) else None
 
         universe_mean = _mean(fwds)
-        decile_long = _mean(top)
-        rule_long = _mean(longs) if longs else None
+        decile_long = _mean([fwds[i] for i in top_i])
+        rule_long = _mean([fwds[i] for i in long_i]) if long_i else None
+
+        # Turnover-aware cost: charge only the names actually replaced.
+        dec_hold = {syms[i] for i in top_i}
+        rule_hold = {syms[i] for i in long_i}
+        t_dec = _turnover(dec_hold, prev_dec)
+        t_rule = _turnover(rule_hold, prev_rule)
+        prev_dec, prev_rule = dec_hold, rule_hold
+        dec_cost = 2.0 * t_dec * one_way
+        rule_cost = 2.0 * t_rule * one_way
+
+        end_counts = {}
+        for r in rows:
+            end_counts[r[5]] = end_counts.get(r[5], 0) + 1
+        end_day = max(end_counts, key=end_counts.get)
+        bfwd = bench_return(bclose, bdates, day, end_day) if bdates else None
+
         periods.append({
             "date": day,
+            "end_date": end_day,
             "year": int(day[:4]),
             "names": len(sigs),
             "ic": spearman(sigs, fwds),
             "decile_gross": decile_gross,
             "decile_net": decile_gross - cost_rate - borrow_period,
+            "decile_net_t": decile_gross - dec_cost - borrow_period,
+            "turnover_decile": round(t_dec, 3),
             "rule_gross": rule_gross,
             "rule_net": (rule_gross - cost_rate - borrow_period)
                         if rule_gross is not None else None,
+            "rule_net_t": (rule_gross - rule_cost - borrow_period)
+                          if rule_gross is not None else None,
+            "turnover_rule": round(t_rule, 3),
             "decile_long": decile_long,
+            "decile_long_abs_t": decile_long - dec_cost,
             "decile_long_excess": decile_long - universe_mean,
-            "decile_long_net": decile_long - universe_mean - roundtrip,
+            "decile_long_net": decile_long - universe_mean - one_way,
+            "decile_long_net_t": decile_long - universe_mean - dec_cost,
             "rule_long": rule_long,
             "rule_long_excess": (rule_long - universe_mean)
                                 if rule_long is not None else None,
-            "rule_long_net": (rule_long - universe_mean - roundtrip)
+            "rule_long_net": (rule_long - universe_mean - one_way)
                              if rule_long is not None else None,
+            "rule_long_net_t": (rule_long - universe_mean - rule_cost)
+                               if rule_long is not None else None,
             "universe_fwd": universe_mean,
-            "n_long": len(longs),
-            "n_short": len(shorts),
+            "bench_fwd": bfwd,
+            "n_long": len(long_i),
+            "n_short": len(short_i),
         })
     return periods, cost_rate, dropped, illiquid
-
 
 # --------------------------------------------------------------------- render
 
@@ -447,6 +560,25 @@ def render_markdown(periods, cost_bps, start_year, end_year, horizon, rule_name,
 
 # ----------------------------------------------------------------------- main
 
+def render_turnover(dec, dec_t, rule, rule_t, periods):
+    t_dec = _mean([p["turnover_decile"] for p in periods if p.get("turnover_decile") is not None]) * 100
+    t_rule = _mean([p["turnover_rule"] for p in periods if p.get("turnover_rule") is not None]) * 100
+    lines = ["\n## Turnover-aware cost\n",
+             f"- Mean decile turnover: {t_dec:.1f}% of names per rebalance | rule: {t_rule:.1f}%",
+             f"- Decile annualized: fixed-turnover {dec['ann_pct']}% -> turnover-aware {dec_t['ann_pct']}%",
+             f"- Rule annualized: fixed-turnover {rule['ann_pct']}% -> turnover-aware {rule_t['ann_pct']}%"]
+    return "\n".join(lines) + "\n"
+
+
+def render_benchmark(bench, bm):
+    lines = ["\n## Benchmark (long-only decile vs index)\n",
+             f"- Benchmark: {bench['name']} | periods {bench['periods']}",
+             f"- Annualized: portfolio (absolute, net of turnover-aware cost) {bench['port_ann_pct']}% | benchmark {bench['bench_ann_pct']}% | excess {bench['excess_ann_pct']}%",
+             f"- Beta {bench['beta']} | alpha {bench['alpha_ann_pct']}%/yr | tracking error {bench['tracking_error_ann_pct']}% | IR {bench['info_ratio']} | corr {bench['corr']}",
+             f"- Benchmark risk: Sharpe {bm['sharpe']} | max drawdown {bm['max_dd_pct']}%"]
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Cross-sectional IC and long-short decile backtest.")
     ap.add_argument("--root", default=".")
@@ -464,6 +596,8 @@ def main(argv=None):
                     help="annualized borrow cost charged to the short leg (0 = off)")
     ap.add_argument("--long-only", action="store_true",
                     help="report the long-only headline (no short leg)")
+    ap.add_argument("--benchmark", default=None,
+                    help="(date,close) CSV to compare the long-only book against")
     ap.add_argument("--json-out", default="reports/portfolio.json")
     ap.add_argument("--md-out", default="reports/portfolio.md")
     args = ap.parse_args(argv)
@@ -473,10 +607,11 @@ def main(argv=None):
     step = args.step or args.horizon
 
     universe, calendar = load_universe(data_dir, args.limit, args.min_bars)
+    benchmark = load_benchmark(args.benchmark) if args.benchmark else None
     periods, cost_rate, dropped, illiquid = run(
         universe, calendar, args.start_year, args.end_year,
         args.horizon, args.cost_bps, step, liquidity_top=args.liquidity_top,
-        borrow_bps=args.borrow_bps)
+        borrow_bps=args.borrow_bps, benchmark=benchmark)
 
     ic = ic_stats([p["ic"] for p in periods])
     dec = metrics([p["decile_net"] for p in periods], args.horizon)
@@ -486,6 +621,21 @@ def main(argv=None):
                       if p.get("decile_long_net") is not None], args.horizon)
     lo_rule = metrics([p["rule_long_net"] for p in periods
                        if p.get("rule_long_net") is not None], args.horizon)
+    dec_t = metrics([p["decile_net_t"] for p in periods], args.horizon)
+    rule_t = metrics([p["rule_net_t"] for p in periods
+                      if p.get("rule_net_t") is not None], args.horizon)
+    lo_dec_t = metrics([p["decile_long_net_t"] for p in periods
+                        if p.get("decile_long_net_t") is not None], args.horizon)
+    lo_rule_t = metrics([p["rule_long_net_t"] for p in periods
+                         if p.get("rule_long_net_t") is not None], args.horizon)
+    bench = bm = None
+    if benchmark:
+        bench = bench_stats([p["decile_long_abs_t"] for p in periods],
+                            [p["bench_fwd"] for p in periods], args.horizon)
+        bm = metrics([p["bench_fwd"] for p in periods
+                      if p.get("bench_fwd") is not None], args.horizon)
+        if bench:
+            bench["name"] = pathlib.Path(args.benchmark).name
 
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -496,6 +646,7 @@ def main(argv=None):
             "liquidity_top": args.liquidity_top,
             "borrow_bps": args.borrow_bps,
             "long_only": args.long_only,
+            "benchmark": args.benchmark,
             "cost_per_period_pct": round(cost_rate * 100, 3),
         },
         "universe": {"symbols": len(universe), "rebalances": len(periods),
@@ -505,6 +656,9 @@ def main(argv=None):
         "decile": dec,
         "rule": rule,
         "long_only": {"decile": lo_dec, "rule": lo_rule},
+        "turnover_aware": {"decile": dec_t, "rule": rule_t,
+                           "long_only": {"decile": lo_dec_t, "rule": lo_rule_t}},
+        "benchmark": ({"stats": bench, "metrics": bm} if bench else None),
         "periods": periods,
     }
 
@@ -513,12 +667,15 @@ def main(argv=None):
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    out_md.write_text(render_markdown(periods, args.cost_bps, args.start_year,
-                                      args.end_year, args.horizon, "mom_12_1_trend_thr20",
-                                      liquidity_top=args.liquidity_top,
-                                      borrow_bps=args.borrow_bps,
-                                      long_only=args.long_only),
-                      encoding="utf-8")
+    md = render_markdown(periods, args.cost_bps, args.start_year,
+                         args.end_year, args.horizon, "mom_12_1_trend_thr20",
+                         liquidity_top=args.liquidity_top,
+                         borrow_bps=args.borrow_bps,
+                         long_only=args.long_only)
+    md += render_turnover(dec, dec_t, rule, rule_t, periods)
+    if bench:
+        md += render_benchmark(bench, bm)
+    out_md.write_text(md, encoding="utf-8")
 
     print(f"symbols {len(universe)}  rebalances {len(periods)}  dropped(corp actions) {dropped}  "
           f"dropped(illiquid) {illiquid}  liquidity_top {args.liquidity_top}  cost/period {cost_rate*100:.2f}%")
@@ -527,6 +684,11 @@ def main(argv=None):
     print(f"rule   net/period {rule['mean_pct']}%  ann {rule['ann_pct']}%  sharpe {rule['sharpe']}  maxDD {rule['max_dd_pct']}%")
     print(f"long-only decile net excess/period {lo_dec['mean_pct']}%  ann {lo_dec['ann_pct']}%  sharpe {lo_dec['sharpe']}")
     print(f"long-only rule   net excess/period {lo_rule['mean_pct']}%  ann {lo_rule['ann_pct']}%  sharpe {lo_rule['sharpe']}")
+    print(f"turnover-aware decile ann {dec_t['ann_pct']}%  rule ann {rule_t['ann_pct']}%")
+    if bench:
+        print(f"benchmark {bench['name']}: ann {bench['bench_ann_pct']}%  "
+              f"decile excess {bench['excess_ann_pct']}%  beta {bench['beta']}  "
+              f"alpha {bench['alpha_ann_pct']}%  IR {bench['info_ratio']}")
     print(f"wrote {out_json} and {out_md}")
     return 0
 

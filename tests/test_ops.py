@@ -324,6 +324,28 @@ class TestWalkForward(unittest.TestCase):
 
 
 class TestPortfolioMath(unittest.TestCase):
+    def test_turnover_fraction(self):
+        self.assertEqual(portfolio._turnover({"a", "b"}, None), 1.0)
+        self.assertEqual(portfolio._turnover({"a", "b"}, {"a", "c"}), 0.5)
+        self.assertEqual(portfolio._turnover({"a", "b"}, {"a", "b"}), 0.0)
+
+    def test_bench_return_nearest_prior(self):
+        close = {"2024-01-01": 100.0, "2024-01-05": 110.0, "2024-01-10": 121.0}
+        dates = sorted(close)
+        self.assertAlmostEqual(
+            portfolio.bench_return(close, dates, "2024-01-01", "2024-01-10"), 0.21)
+        self.assertAlmostEqual(
+            portfolio.bench_return(close, dates, "2024-01-02", "2024-01-06"), 0.10)
+        self.assertIsNone(
+            portfolio.bench_return(close, dates, "2023-12-01", "2024-01-05"))
+
+    def test_bench_stats_alpha_beta(self):
+        bench = [0.01, -0.02, 0.03, 0.0]
+        port = [0.02, -0.04, 0.06, 0.0]  # exactly 2x -> beta 2, alpha 0
+        st = portfolio.bench_stats(port, bench, horizon=20)
+        self.assertAlmostEqual(st["beta"], 2.0, places=2)
+        self.assertAlmostEqual(st["alpha_ann_pct"], 0.0, places=1)
+
     def test_spearman_perfect_and_inverse(self):
         self.assertAlmostEqual(portfolio.spearman([1, 2, 3, 4], [10, 20, 30, 40]), 1.0)
         self.assertAlmostEqual(portfolio.spearman([1, 2, 3, 4], [40, 30, 20, 10]), -1.0)
