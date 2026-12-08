@@ -131,10 +131,18 @@ if [[ -n "$RESUME_DIR" ]]; then
   echo "[$STAMP] resuming run in $OUT"
 else
   OUT="$OUT_ROOT/${AS_OF}_${SAFE}_${STAMP}"
-  mkdir -p "$OUT"
   ln -sfn "$(basename "$OUT")" "$OUT_ROOT/latest" 2>/dev/null || true
 fi
-mkdir -p "$OUT" "$ROOT/logs"
+
+# Take the pipeline-wide lock before creating the run directory or computing
+# facts, so a rejected concurrent invocation leaves no stub artifacts behind.
+mkdir -p "$ROOT/logs"
+exec 9>"$ROOT/logs/all_agents_pipeline.lock"
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  echo "[$(date -u)] another all-agents pipeline is active; exiting 75 (try again later)" >&2
+  exit 75
+fi
+mkdir -p "$OUT"
 
 # Deterministic market facts injected into the price-sensitive briefs so agents
 # quote authoritative levels/dates and state basis differences explicitly. The
@@ -142,12 +150,6 @@ mkdir -p "$OUT" "$ROOT/logs"
 # the consolidated report can enforce engagement with an actionable setup.
 FACTS="$(python3 "$ROOT/scripts/market_facts.py" --symbol "$SYMBOL" --as-of "$AS_OF" --data-dir "$TRADINGAGENTS_NSE_DATA_DIR" --cache-dir "$ROOT/reports/facts_cache" --fii-csv "${FII_DII_CSV:-/home/ubuntu/stock_trading_scripts/fiidii_daily_cache.csv}" --state-out "$OUT/market_state.json" 2>/dev/null || true)"
 [[ -n "$FACTS" ]] || FACTS="NO_DATA_AVAILABLE (market facts computation failed)"
-
-exec 9>"$ROOT/logs/all_agents_pipeline.lock"
-if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
-  echo "[$(date -u)] another all-agents pipeline is active; exiting 75 (try again later)" >&2
-  exit 75
-fi
 
 MODEL="$(python3 - <<'PY'
 import json, os
