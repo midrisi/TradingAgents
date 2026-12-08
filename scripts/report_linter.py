@@ -76,6 +76,12 @@ RECON_MARKERS = (
     "timestamp noise", "basis difference", "window-length effect",
     "window difference", "not a contradiction", "differ only by window",
     "windows are not matched", "window-dependent",
+    # live phrasing (CHENNPETRO): "label the difference explicitly: both
+    # windows agree ... the 250-session beta is lower because the recent
+    # unwind was idiosyncratic"
+    "label the difference", "both windows agree", "windows agree",
+    "different window", "longer window", "full-2y",
+    "statistically indistinguishable",
 )
 CONTAMINATION = ("ONGC", "NIFTY", "SEBI", "bhavcopy", "Rs crore", "Reliance", "USD/INR")
 VOL_SPREAD_WARN_PP = 1.5
@@ -187,12 +193,29 @@ def check_beta(run_dir: pathlib.Path, findings: list, symbol: str | None) -> Non
                 texts[path.name] = text
     if len(texts) < 2:
         return
-    vals = [float(m.group(1).replace("\u2212", "-"))
-            for text in texts.values() for m in _matches(text)]
+    per_file = {
+        name: [float(m.group(1).replace("\u2212", "-")) for m in _matches(text)]
+        for name, text in texts.items()
+    }
+    vals = [v for values in per_file.values() for v in values]
     if not vals or max(vals) - min(vals) <= BETA_SPREAD_WARN:
         return
+    # A file that only quotes the value most other files agree on does not need
+    # to explain anything - it is not the divergent one. The consensus must be
+    # a genuine majority (quoted by >=2 files, with no tie), otherwise every
+    # file is on its own and each must reconcile locally.
+    votes: dict[float, int] = {}
+    for values in per_file.values():
+        for value in {round(v, 4) for v in values}:
+            votes[value] = votes.get(value, 0) + 1
+    best = max(votes.values()) if votes else 0
+    top = [v for v, n in votes.items() if n == best]
+    consensus = top[0] if best >= 2 and len(top) == 1 else None
     unreconciled = []
     for name, text in texts.items():
+        values = per_file[name]
+        if consensus is not None and max(abs(v - consensus) for v in values) <= BETA_SPREAD_WARN:
+            continue  # consistent with the cross-file consensus
         low = text.lower()
         reconciled = False
         for match in _matches(text):

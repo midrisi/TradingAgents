@@ -728,6 +728,35 @@ class TestLinterBetaCheck(unittest.TestCase):
                 f["check"] == "beta_variance" and f["severity"] == "WARN"
                 for f in findings))
 
+    def test_consensus_value_needs_no_marker(self):
+        # Three files quote the pipeline value 0.12; only the file carrying the
+        # divergent 0.375 must reconcile. (CHENNPETRO case.)
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "01_equity.md", "# T\n\nBeta vs ^NSEI 0.12 (250 sessions).\n")
+            _write(d, "03_risk.md", "# T\n\nBeta vs ^NSEI is 0.12.\n")
+            _write(d, "04_macro.md", "# T\n\nbeta 0.12 vs NSE\n")
+            _write(d, "02_quant.md", "# T\n\nBeta 0.12; my 2y run gives beta 0.375.\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-07")
+            beta = [f for f in findings if f["check"] == "beta_variance"]
+            self.assertEqual(len(beta), 1, findings)
+            self.assertIn("02_quant.md", beta[0]["message"])
+            self.assertNotIn("01_equity.md", beta[0]["message"])
+
+    def test_window_difference_phrasing_is_reconciled(self):
+        # CHENNPETRO: pipeline 0.12 vs a 2-year 0.375, reconciled in prose —
+        # the marker list must recognize this phrasing.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "02_quant.md",
+                   "# T\n\nBeta vs ^NSEI 0.12 (last 250 common sessions). My full-2y computation gives "
+                   "beta 0.375 (SE 0.16) - label the difference explicitly: both windows agree the stock "
+                   "is nearly uncorrelated.\n")
+            _write(d, "03_risk.md",
+                   "# T\n\nBeta vs ^NSEI is 0.12 (SE 0.22); statistically indistinguishable from zero.\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-07")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"], findings)
+
     def test_locally_reconciled_beta_does_not_warn(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
