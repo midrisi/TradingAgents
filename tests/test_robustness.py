@@ -790,6 +790,28 @@ class TestLinterBetaCheck(unittest.TestCase):
             self.assertTrue(beta_findings)
             self.assertNotIn("25.00", beta_findings[0]["message"])
 
+    def test_trailing_prose_number_is_not_a_beta(self):
+        # HCLTECH: "0.73 beta cut both ways and the +8% premium" — the "+8"
+        # far after the word beta is not a beta value.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "04_macro.md",
+                   "# T\n\nthe 40% annualized 20d vol and 0.73 beta cut both ways and the +8% premium unwinds\n")
+            _write(d, "02_quant.md", "# T\n\nBeta vs ^NSEI: 0.73; correlation 0.33\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-07")
+            self.assertFalse([f for f in findings if f["check"] == "beta_variance"], findings)
+
+    def test_value_before_word_is_detected(self):
+        # "0.73 beta" is a quote too; a conflicting "beta 0.20" must warn.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "02_quant.md", "# T\n\n0.73 beta to the index.\n")
+            _write(d, "03_risk.md", "# T\n\nbeta 0.20 vs NSE\n")
+            findings = linter.lint_dir(d, "TEST.NS", "2026-12-07")
+            beta = [f for f in findings if f["check"] == "beta_variance"]
+            self.assertTrue(beta)
+            self.assertIn("0.53", beta[0]["message"])
+
     def test_unreconciled_spread_still_warns_with_window_counts(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)

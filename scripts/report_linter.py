@@ -51,18 +51,26 @@ PLACEHOLDER_RE = re.compile(
     r"BENCH_NOTE|RISK_HINT|Q3_CONTEXT|STOP_RULE|DECISION_CONTRACT|LINT_BANNER_LINE)\b"
 )
 VOL_RE = re.compile(r"realized vol(?:atility)?[^0-9\n]{0,24}(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE)
-# Glue excludes "[" (citation markers like "[5]"); the lookbehind rejects
-# numbers glued to letters (index names like NIFTY50). Real beta mentions
-# carry a separator: "beta (0.43)", "beta ~0", "beta is -0.01", "beta = **0.43**".
-# The trailing lookahead rejects window/session-count phrasing ("last 250 common
-# sessions", "493-session window") that would otherwise parse as a beta value.
+# A beta quote is a number attached to the word "beta", optionally through a
+# benchmark ("vs ^NSEI") and a copula ("of/is/about"). The connector is short
+# and word-bounded so unrelated figures are not captured: the HCLTECH run had
+# "0.73 beta ... and the +8% premium" (captured "+8") and the COALINDIA run had
+# "beta. Low 20d vol" (captured "20"). Window counts ("250 common sessions")
+# remain rejected by the trailing lookahead; thousands separators ("25,921")
+# by the comma guard; partial-number backtracking by the (?!\d) guard.
 BETA_RE = re.compile(
-    r"\bbeta\b[^0-9\n\.\[]{0,24}(?<![A-Za-z0-9\[])(-?\d+(?:\.\d+)?)(?!\d)"
+    r"\bbeta\b"
+    r"(?:\s*(?:vs\.?|versus|to|against)\s*[\^A-Za-z0-9]{1,14})?"
+    r"(?:\s*(?:of|is|was|at|around|about|roughly|near)){0,2}"
+    r"[\s:=\-~≈(*`]{0,6}"
+    r"([-−]?\d+(?:\.\d+)?)(?!\d)"
     r"(?![\s-]*(?:session|sessions|common|day|days|obs|observations|window)\b)"
-    r"(?!,\d)",  # (?!) blocks partial-number backtracking ("250" -> "25");
-    # the comma guard rejects thousands-separated numbers ("NIFTY 25,921")
+    r"(?!,\d)",
     re.IGNORECASE,
 )
+# Values can also precede the word: "0.73 beta to the Nifty".
+BETA_POST_RE = re.compile(
+    r"([-−]?\d+(?:\.\d+)?)(?!\d)[\s*]{0,2}x?\s*beta\b", re.IGNORECASE)
 RSI_RE = re.compile(r"RSI(?:\(14\)|14)?[^0-9\n]{0,12}(\d{1,2}(?:\.\d+)?)", re.IGNORECASE)
 RECON_MARKERS = (
     "timestamp noise", "basis difference", "window-length effect",
@@ -168,22 +176,26 @@ def check_beta(run_dir: pathlib.Path, findings: list, symbol: str | None) -> Non
     """
     if not symbol or not symbol.upper().endswith(".NS"):
         return
+    def _matches(text: str):
+        return list(BETA_RE.finditer(text)) + list(BETA_POST_RE.finditer(text))
+
     texts: dict[str, str] = {}
     for path in _report_files(run_dir):
         if path.name.startswith(("01_", "02_", "03_", "04_", "05_")):
             text = path.read_text(encoding="utf-8", errors="replace")
-            if BETA_RE.search(text):
+            if _matches(text):
                 texts[path.name] = text
     if len(texts) < 2:
         return
-    vals = [float(m) for text in texts.values() for m in BETA_RE.findall(text)]
+    vals = [float(m.group(1).replace("\u2212", "-"))
+            for text in texts.values() for m in _matches(text)]
     if not vals or max(vals) - min(vals) <= BETA_SPREAD_WARN:
         return
     unreconciled = []
     for name, text in texts.items():
         low = text.lower()
         reconciled = False
-        for match in BETA_RE.finditer(text):
+        for match in _matches(text):
             window = low[max(0, match.start() - BETA_RECON_RADIUS): match.end() + BETA_RECON_RADIUS]
             if any(marker in window for marker in RECON_MARKERS):
                 reconciled = True
