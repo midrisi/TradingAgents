@@ -21,6 +21,8 @@ report is handed to a human:
                              CRITICAL.
   6. partial_bar_label      — an intraday (unfinished-session) run whose final
                              report never says so. WARN.
+  7. bottom_engagement      — a BOTTOM_FORMING / REVERSAL_CONFIRMED market
+                              state that the final call never addresses. WARN.
 
 Exit code is 1 when any CRITICAL finding exists, else 0. WARN findings never
 fail the run — the point is visibility, not obstruction. stdlib only.
@@ -281,6 +283,55 @@ def check_final_call(run_dir: pathlib.Path, findings: list) -> None:
         ))
 
 
+BOTTOM_ENGAGE_RE = re.compile(
+    r"\b(?:bottom(?:ing|ed|s)?|reversal|reversing|capitulat\w*|accumulat\w*|"
+    r"staged|invalidation|invalidate|buy zone|add(?:ing)? on)\b",
+    re.IGNORECASE,
+)
+
+
+def check_bottom_engagement(run_dir: pathlib.Path, findings: list) -> None:
+    """The deterministic market state must be engaged when it is actionable.
+
+    When the pipeline's own rules say BOTTOM_FORMING or REVERSAL_CONFIRMED, the
+    final synthesis may disagree, but it must address the setup explicitly
+    instead of silently ignoring it (the failure mode: a flat Hold while the
+    price sits at a 52-week low). WARN only - evidence stays reviewable.
+    """
+    state_path = run_dir / "market_state.json"
+    if not state_path.exists():
+        return
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    name = state.get("state")
+    if name not in ("BOTTOM_FORMING", "REVERSAL_CONFIRMED"):
+        return
+    final = run_dir / "05_final.md"
+    text = final.read_text(encoding="utf-8", errors="replace") if final.exists() else ""
+    if not BOTTOM_ENGAGE_RE.search(text):
+        findings.append({
+            "check": "bottom_engagement",
+            "severity": "WARN",
+            "file": "05_final.md",
+            "message": (f"deterministic market state {name} is not engaged in the final call "
+                        f"(no bottom/reversal/accumulation discussion)"),
+        })
+        return
+    m = re.search(r"(?im)^\s*Rating:\s*(.+?)\s*$", text)
+    rating = m.group(1).strip() if m else ""
+    norm = _report.normalize_stance(rating) if _report else rating
+    if name == "REVERSAL_CONFIRMED" and norm in ("", "Hold", "No view"):
+        findings.append({
+            "check": "bottom_engagement",
+            "severity": "WARN",
+            "file": "05_final.md",
+            "message": (f"REVERSAL_CONFIRMED setup but the final rating is "
+                        f"{rating or 'missing'}; the confirmed reversal is not reflected in the call"),
+        })
+
+
 def check_partial_bar(run_dir: pathlib.Path, findings: list, symbol: str | None, as_of: str | None) -> None:
     if not symbol or symbol.upper().endswith(".NS") or not as_of:
         return
@@ -306,6 +357,7 @@ def lint_dir(run_dir: pathlib.Path, symbol: str | None = None, as_of: str | None
     check_beta(run_dir, findings, symbol)
     check_contamination(run_dir, findings, symbol)
     check_final_call(run_dir, findings)
+    check_bottom_engagement(run_dir, findings)
     check_partial_bar(run_dir, findings, symbol, as_of)
     return findings
 

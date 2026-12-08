@@ -112,10 +112,6 @@ if [[ -z "$RESUME_DIR" && "${FORCE:-0}" != "1" ]]; then
   fi
 fi
 
-# Deterministic market facts injected into the price-sensitive briefs so agents
-# quote authoritative levels/dates and state basis differences explicitly.
-FACTS="$(python3 "$ROOT/scripts/market_facts.py" --symbol "$SYMBOL" --as-of "$AS_OF" --data-dir "$TRADINGAGENTS_NSE_DATA_DIR" --cache-dir "$ROOT/reports/facts_cache" --fii-csv "${FII_DII_CSV:-/home/ubuntu/stock_trading_scripts/fiidii_daily_cache.csv}" 2>/dev/null || true)"
-[[ -n "$FACTS" ]] || FACTS="NO_DATA_AVAILABLE (market facts computation failed)"
 
 # Index beta against ^NSEI is meaningless for crypto and metals; the agent files
 # hardcode it, so override per symbol class in the briefs.
@@ -139,6 +135,13 @@ else
   ln -sfn "$(basename "$OUT")" "$OUT_ROOT/latest" 2>/dev/null || true
 fi
 mkdir -p "$OUT" "$ROOT/logs"
+
+# Deterministic market facts injected into the price-sensitive briefs so agents
+# quote authoritative levels/dates and state basis differences explicitly. The
+# bottom/reversal classifier is persisted to market_state.json so the linter and
+# the consolidated report can enforce engagement with an actionable setup.
+FACTS="$(python3 "$ROOT/scripts/market_facts.py" --symbol "$SYMBOL" --as-of "$AS_OF" --data-dir "$TRADINGAGENTS_NSE_DATA_DIR" --cache-dir "$ROOT/reports/facts_cache" --fii-csv "${FII_DII_CSV:-/home/ubuntu/stock_trading_scripts/fiidii_daily_cache.csv}" --state-out "$OUT/market_state.json" 2>/dev/null || true)"
+[[ -n "$FACTS" ]] || FACTS="NO_DATA_AVAILABLE (market facts computation failed)"
 
 exec 9>"$ROOT/logs/all_agents_pipeline.lock"
 if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
@@ -500,6 +503,11 @@ EOF
   done
   cat <<EOF
 
+Confidence must be consistent with the matrix above. If the matrix confidence is Medium or High
+and your Rating matches the matrix recommendation, do not report Low unless the Rationale names the
+specific conflicting evidence. If the MARKET STATE section above is BOTTOM_FORMING or
+REVERSAL_CONFIRMED, state explicitly whether the setup is actionable and name the invalidation level.
+
 End with this exact block:
 
 ### FINAL CALL
@@ -525,7 +533,7 @@ python3 "$ROOT/scripts/all_agents_report.py" extract \
   --label "Portfolio lead synthesis" --agent "" \
   --symbol "$SYMBOL" --as-of "$AS_OF" --kind final
 tolerate_cap "05_final" "Portfolio lead synthesis" "$OUT/05_final.md" "$final_code"
-python3 "$ROOT/scripts/all_agents_report.py" constrain-final --file "$OUT/05_final.md" >/dev/null 2>&1 || true
+python3 "$ROOT/scripts/all_agents_report.py" constrain-final --file "$OUT/05_final.md" --matrix "$OUT/decision_matrix.json" >/dev/null 2>&1 || true
 if [[ "$final_code" -ne 0 && -z "${SOFT[05_final]:-}" ]]; then
   echo "[Portfolio lead synthesis] exit $final_code; see $OUT/05_final.err" >&2
 fi
@@ -562,6 +570,22 @@ Workflow: four single-agent sessions, one deterministic matrix, then one portfol
 
 EOF
   cat "$OUT/decision_matrix.md"
+  if [[ -f "$OUT/market_state.json" ]]; then
+    printf '\n'
+    python3 - "$OUT/market_state.json" <<'PYSTATE'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+m = d.get("metrics", {})
+print("### Deterministic market state\n")
+print(f"- State: **{d.get('state')}** - {d.get('action')}")
+if m.get("last_close") is not None:
+    print(f"- 52-week position: close {m['last_close']} at {m.get('range_pos_52w_pct')}% of the "
+          f"52-week range (low {m.get('low_252')} / high {m.get('high_252')}), "
+          f"{m.get('drawdown_from_52w_high_pct'):+.1f}% from the high; RSI14 {m.get('rsi14')}")
+hit = [k for k, v in d.get("triggers", {}).items() if v.get("hit")]
+print(f"- Triggers ({d.get('trigger_count')}/6 fired): {', '.join(hit) if hit else 'none'}")
+PYSTATE
+  fi
   printf '\n---\n\n'
   cat "$OUT/05_final.md"
   printf '\n---\n\n## Deep-dive verification\n\n'

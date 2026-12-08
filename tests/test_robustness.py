@@ -802,5 +802,187 @@ class TestLinterBetaCheck(unittest.TestCase):
                 for f in findings))
 
 
+class TestMarketState(unittest.TestCase):
+    def _dates(self, n):
+        return [(dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(n)]
+
+    def _state(self, closes):
+        return facts.market_state(closes, self._dates(len(closes)), [1_000_000.0] * len(closes))
+
+    def test_insufficient_history(self):
+        st = self._state([100 - i * 0.1 for i in range(50)])
+        self.assertEqual(st["state"], "INSUFFICIENT_HISTORY")
+
+    def test_uptrend(self):
+        closes = [100 * (1.003 ** i) for i in range(300)]
+        self.assertEqual(self._state(closes)["state"], "UPTREND")
+
+    def test_oversold_unconfirmed_is_not_a_bottom(self):
+        closes = [100 - i * 0.0833 for i in range(300)]
+        st = self._state(closes)
+        self.assertEqual(st["state"], "OVERSOLD_UNCONFIRMED")
+        self.assertEqual(st["trigger_count"], 0)
+        self.assertLess(st["metrics"]["drawdown_from_52w_high_pct"], -15)
+
+    def test_downtrend(self):
+        closes = [100 - min(i, 250) * 0.08 for i in range(300)]
+        for i in range(250, 300):
+            closes[i] = 80 + (i - 250) * 0.012
+        self.assertEqual(self._state(closes)["state"], "DOWNTREND")
+
+    def test_bottom_forming(self):
+        closes = [100 - min(i, 240) * (24 / 240) for i in range(300)]
+        for i in range(240, 295):
+            closes[i] = 76 - (i - 240) * (8 / 55)
+        for i in range(295, 300):
+            closes[i] = 68 + (i - 295) * 0.25
+        st = self._state(closes)
+        self.assertEqual(st["state"], "BOTTOM_FORMING")
+        self.assertGreaterEqual(st["trigger_count"], 1)
+        self.assertLessEqual(st["metrics"]["drawdown_from_52w_high_pct"], -15)
+
+    def test_reversal_confirmed(self):
+        closes = [100 - min(i, 290) * (32 / 290) for i in range(300)]
+        for i in range(290, 300):
+            closes[i] = 68 + (i - 290) * 0.3
+        st = self._state(closes)
+        self.assertEqual(st["state"], "REVERSAL_CONFIRMED")
+        self.assertGreaterEqual(st["trigger_count"], 3)
+        self.assertTrue(st["structural_trigger"])
+
+    def test_lines_carry_state_and_rule(self):
+        closes = [100 * (1.003 ** i) for i in range(300)]
+        text = "\n".join(facts.market_state_lines(
+            closes, self._dates(300), [1_000_000.0] * 300))
+        self.assertIn("MARKET STATE", text)
+        self.assertIn("UPTREND", text)
+        self.assertIn("a low price alone is never a bottom call", text.lower())
+
+
+class TestConfidenceCalibration(unittest.TestCase):
+    def _args(self, d: pathlib.Path):
+        return types.SimpleNamespace(
+            dir=str(d), symbol="TEST", as_of="2026-12-06",
+            out_md=str(d / "m.md"), out_json=str(d / "m.json"),
+            data_dir=None, trend_overlay=True,
+        )
+
+    def _run(self, stances):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name, stance in zip(
+                    ("01_equity.md", "02_quant.md", "03_risk.md", "04_macro.md"), stances):
+                if stance is None:
+                    _write(d, name, "# T\n\nNothing material.\n")
+                else:
+                    _write(d, name, f"# T\n\n- **Stance**: {stance}\n- **Confidence**: Medium\n")
+            report.matrix(self._args(d))
+            return json.loads((d / "m.json").read_text())
+
+    def test_unanimous_hold_is_medium_not_low(self):
+        payload = self._run(["Hold"] * 4)
+        self.assertEqual(payload["recommendation"], "Hold")
+        self.assertEqual(payload["confidence"], "Medium")
+        self.assertIn("unanimous", payload["confidence_reason"])
+
+    def test_full_conviction_is_high(self):
+        payload = self._run(["Buy"] * 4)
+        self.assertEqual(payload["recommendation"], "Buy")
+        self.assertEqual(payload["confidence"], "High")
+
+    def test_conflicting_views_stay_low(self):
+        payload = self._run(["Buy", "Sell", "Hold", "Hold"])
+        self.assertEqual(payload["recommendation"], "Hold")
+        self.assertEqual(payload["confidence"], "Low")
+
+    def test_gate_failure_is_none(self):
+        payload = self._run(["Buy", "Sell", None, None])
+        self.assertFalse(payload["gate"]["passed"])
+        self.assertEqual(payload["confidence"], "None")
+
+
+class TestFinalConfidenceSync(unittest.TestCase):
+    def _text(self, rating, confidence):
+        return (f"### FINAL CALL\nRating: {rating}\nConfidence: {confidence}\n"
+                f"Horizon: 12 months\nRationale: x\n")
+
+    def test_matrix_floor_raises_low_to_medium(self):
+        out, changed = report.constrain_final_text(
+            self._text("Hold", "Low"),
+            {"recommendation": "Hold", "confidence": "Medium"})
+        self.assertTrue(changed)
+        self.assertIn("Confidence: Medium", out)
+
+    def test_matrix_floor_never_lowers_high(self):
+        out, changed = report.constrain_final_text(
+            self._text("Hold", "High"),
+            {"recommendation": "Hold", "confidence": "Medium"})
+        self.assertFalse(changed)
+
+    def test_floor_ignored_when_rating_disagrees(self):
+        out, changed = report.constrain_final_text(
+            self._text("Underweight", "Low"),
+            {"recommendation": "Hold", "confidence": "Medium"})
+        self.assertFalse(changed)
+
+    def test_no_view_still_forces_none(self):
+        out, changed = report.constrain_final_text(self._text("No view", "Medium"))
+        self.assertTrue(changed)
+        self.assertIn("Confidence: None", out)
+
+
+class TestBottomEngagementLint(unittest.TestCase):
+    def _findings(self, d: pathlib.Path, state: str, final_text: str):
+        _write(d, "05_final.md", final_text)
+        (d / "market_state.json").write_text(json.dumps({"state": state}))
+        return [f for f in linter.lint_dir(d, "TEST.NS", "2026-12-07")
+                if f["check"] == "bottom_engagement"]
+
+    def test_bottom_forming_unaddressed_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            found = self._findings(
+                d, "BOTTOM_FORMING",
+                "### FINAL CALL\nRating: Hold\nConfidence: Low\nRationale: x\n")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["severity"], "WARN")
+
+    def test_bottom_forming_addressed_is_clean(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            found = self._findings(
+                d, "BOTTOM_FORMING",
+                "### FINAL CALL\nRating: Hold\nConfidence: Low\n"
+                "Rationale: The bottom formation is early; wait for a reversal trigger.\n")
+            self.assertFalse(found)
+
+    def test_reversal_confirmed_with_hold_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            found = self._findings(
+                d, "REVERSAL_CONFIRMED",
+                "### FINAL CALL\nRating: Hold\nConfidence: Low\n"
+                "Rationale: Reversal confirmed but we stay cautious.\n")
+            self.assertEqual(len(found), 1)
+            self.assertIn("not reflected", found[0]["message"])
+
+    def test_reversal_confirmed_with_overweight_is_clean(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            found = self._findings(
+                d, "REVERSAL_CONFIRMED",
+                "### FINAL CALL\nRating: Overweight\nConfidence: Medium\n"
+                "Rationale: Reversal confirmed; accumulate in stages.\n")
+            self.assertFalse(found)
+
+    def test_missing_state_file_is_silent(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            _write(d, "05_final.md", "### FINAL CALL\nRating: Hold\n")
+            found = [f for f in linter.lint_dir(d, "TEST.NS", "2026-12-07")
+                     if f["check"] == "bottom_engagement"]
+            self.assertFalse(found)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

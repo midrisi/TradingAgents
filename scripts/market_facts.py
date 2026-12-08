@@ -237,6 +237,243 @@ MACRO_SYMBOLS = [
 DEFAULT_FII_CSV = "/home/ubuntu/stock_trading_scripts/fiidii_daily_cache.csv"
 
 
+# ---------------------------------------------------------------------------
+# Deterministic market state: bottom / reversal classifier.
+#
+# The pipeline's agents returned a flat Hold regardless of how far an
+# instrument had fallen. This block answers the price-structure question with
+# fixed, auditable rules: how deep the drawdown is, where the close sits in the
+# 52-week range, and whether any reversal trigger has fired. A low price alone
+# is never a bottom call; confirmation is required and named.
+# ---------------------------------------------------------------------------
+MARKET_STATE_TRIGGERS = (
+    "higher_low", "sma20_reclaim", "rsi_recovery",
+    "volume_thrust", "momentum_turn", "range_upper",
+)
+
+
+def wilder_rsi_series(closes: list[float], period: int = 14) -> list[float | None]:
+    """Wilder RSI aligned to closes; None until the first full period."""
+    out: list[float | None] = [None] * len(closes)
+    if len(closes) < period + 1:
+        return out
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        ch = closes[i] - closes[i - 1]
+        gains += max(ch, 0.0)
+        losses += max(-ch, 0.0)
+    avg_gain, avg_loss = gains / period, losses / period
+
+    def _rsi(g: float, l: float) -> float:
+        return 100.0 if l == 0 else 100.0 - 100.0 / (1.0 + g / l)
+
+    out[period] = _rsi(avg_gain, avg_loss)
+    for i in range(period + 1, len(closes)):
+        ch = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(ch, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-ch, 0.0)) / period
+        out[i] = _rsi(avg_gain, avg_loss)
+    return out
+
+
+def market_state(closes: list[float], dates: list[str],
+                 vols: list[float] | None = None) -> dict:
+    """Classify the current price structure for bottom/reversal decisions.
+
+    Rule-based and auditable: every trigger is a fixed-window, thresholded
+    condition. The state describes the present structure; it is not a forecast,
+    and the action text is conditional on named confirmations.
+    """
+    n = len(closes)
+    if n < 120:
+        return {
+            "state": "INSUFFICIENT_HISTORY",
+            "action": "Fewer than 120 sessions - no bottom call is possible.",
+            "trigger_count": 0,
+            "triggers": {},
+            "structural_trigger": False,
+            "metrics": {"sessions": n},
+        }
+
+    last = closes[-1]
+    window = closes[-252:] if n >= 252 else closes
+    hi252, lo252 = max(window), min(window)
+    pos52 = (last - lo252) / (hi252 - lo252) * 100.0 if hi252 > lo252 else 50.0
+    dd = (last / hi252 - 1.0) * 100.0
+
+    def sma_at(i: int, period: int) -> float | None:
+        if i + 1 < period:
+            return None
+        return sum(closes[i - period + 1:i + 1]) / period
+
+    sma20 = sma_at(n - 1, 20)
+    sma50 = sma_at(n - 1, 50)
+    sma200 = sma_at(n - 1, 200)
+
+    def ret(k: int) -> float | None:
+        return (closes[-1] / closes[-1 - k] - 1.0) * 100.0 if n > k else None
+
+    rsi_series = wilder_rsi_series(closes)
+    rsi = rsi_series[-1]
+
+    min20 = min(closes[-20:])
+    max20 = max(closes[-20:])
+    prev20 = closes[-40:-20] if n >= 40 else []
+    min_prev20 = min(prev20) if prev20 else None
+    max_prev20 = max(prev20) if prev20 else None
+    higher_low = bool(min_prev20 is not None and min20 > min_prev20)
+    lower_high = bool(max_prev20 is not None and max20 < max_prev20)
+
+    reclaim = False
+    if sma20 is not None and last > sma20:
+        for i in range(max(20, n - 10), n):
+            prev_sma = sma_at(i - 1, 20)
+            cur_sma = sma_at(i, 20)
+            if (prev_sma is not None and cur_sma is not None
+                    and closes[i] > cur_sma and closes[i - 1] <= prev_sma):
+                reclaim = True
+                break
+
+    recent_rsi = [v for v in rsi_series[-15:] if v is not None]
+    rsi_recovery = bool(
+        rsi is not None and rsi > 40.0 and recent_rsi and min(recent_rsi) < 30.0
+    )
+
+    vol_thrust = False
+    avg60 = None
+    if vols and len(vols) >= 60:
+        avg60 = sum(vols[-60:]) / 60
+        up_vols = [vols[i] for i in range(max(1, n - 5), n) if closes[i] > closes[i - 1]]
+        vol_thrust = bool(avg60 > 0 and up_vols
+                          and (sum(up_vols) / len(up_vols)) >= 1.5 * avg60)
+
+    r5, r20 = ret(5), ret(20)
+    r60 = ret(60)
+    mom_turn = bool(r5 is not None and r20 is not None and r5 > 2.0 and r20 < 0.0)
+
+    low60 = min(closes[-60:]) if n >= 60 else min(closes)
+    range_upper = bool(
+        max20 > min20
+        and (last - min20) / (max20 - min20) >= 0.6
+        and min20 <= low60 * 1.001
+    )
+
+    triggers = {
+        "higher_low": {
+            "hit": higher_low,
+            "detail": (f"20d low {min20:.2f} vs prior 20d low {min_prev20:.2f}"
+                       if min_prev20 is not None else "prior window unavailable"),
+        },
+        "sma20_reclaim": {
+            "hit": reclaim,
+            "detail": f"close {last:.2f} vs SMA20 {sma20:.2f} (cross within 10 sessions)"
+                      if sma20 is not None else "SMA20 unavailable",
+        },
+        "rsi_recovery": {
+            "hit": rsi_recovery,
+            "detail": (f"RSI14 {rsi:.1f} (dipped below 30 in last 15 sessions)"
+                       if rsi is not None else "RSI unavailable"),
+        },
+        "volume_thrust": {
+            "hit": vol_thrust,
+            "detail": ("5d up-day volume >= 1.5x 60d average" if vol_thrust
+                       else f"5d up-day volume vs 60d avg {avg60:,.0f}" if avg60
+                       else "volume unavailable"),
+        },
+        "momentum_turn": {
+            "hit": mom_turn,
+            "detail": f"5d {r5:+.2f}% / 20d {r20:+.2f}%",
+        },
+        "range_upper": {
+            "hit": range_upper,
+            "detail": (f"close at {((last - min20) / (max20 - min20) * 100.0) if max20 > min20 else 0.0:.0f}% of the 20d range"),
+        },
+    }
+    count = sum(1 for t in triggers.values() if t["hit"])
+    structural = triggers["higher_low"]["hit"] or triggers["sma20_reclaim"]["hit"]
+
+    if dd <= -10.0 and count >= 3 and structural:
+        state = "REVERSAL_CONFIRMED"
+        action = ("Reversal confirmed - a bottom call is evidence-supported. Accumulation is justified "
+                  "now; use the 20d low as the invalidation level and add the balance on follow-through.")
+    elif dd <= -15.0 and rsi is not None and rsi <= 40.0 and count >= 1:
+        state = "BOTTOM_FORMING"
+        action = ("Early bottom formation - staged accumulation is defensible, but do not call the bottom "
+                  "yet. Add the balance only after a confirmed reversal (>=3 triggers including a higher "
+                  "low or SMA20 reclaim).")
+    elif dd <= -15.0 and rsi is not None and rsi < 35.0 and count == 0:
+        state = "OVERSOLD_UNCONFIRMED"
+        action = ("Oversold but unconfirmed - do not call a bottom or add here. Wait for a trigger "
+                  "(higher low, SMA20 reclaim, RSI recovery above 40, or volume thrust).")
+    elif sma200 is not None and sma50 is not None and last < sma200 and sma50 < sma200:
+        state = "DOWNTREND"
+        action = ("Trend is down - a low price is not a bottom. Do not add on weakness alone; require "
+                  "a confirmed reversal (>=3 triggers) before accumulating.")
+    elif sma200 is not None and sma50 is not None and last > sma200 and sma50 > sma200:
+        state = "UPTREND"
+        action = ("Trend is up - dips are buyable only on a confirmed reversal trigger, not on price "
+                  "weakness alone.")
+    else:
+        state = "RANGE"
+        action = "No structural edge - require a breakout or a confirmed reversal before adding."
+
+    return {
+        "state": state,
+        "action": action,
+        "trigger_count": count,
+        "triggers": triggers,
+        "structural_trigger": structural,
+        "metrics": {
+            "sessions": n,
+            "last_close": round(last, 2),
+            "high_252": round(hi252, 2),
+            "low_252": round(lo252, 2),
+            "range_pos_52w_pct": round(pos52, 1),
+            "drawdown_from_52w_high_pct": round(dd, 1),
+            "rsi14": round(rsi, 1) if rsi is not None else None,
+            "sma20": round(sma20, 2) if sma20 is not None else None,
+            "sma50": round(sma50, 2) if sma50 is not None else None,
+            "sma200": round(sma200, 2) if sma200 is not None else None,
+            "ret_5d_pct": round(r5, 2) if r5 is not None else None,
+            "ret_20d_pct": round(r20, 2) if r20 is not None else None,
+            "ret_60d_pct": round(r60, 2) if r60 is not None else None,
+            "higher_low": higher_low,
+            "lower_high": lower_high,
+        },
+    }
+
+
+def market_state_lines(closes: list[float], dates: list[str],
+                       vols: list[float] | None = None) -> list[str]:
+    """Prompt-ready MARKET STATE section (single source for every agent)."""
+    st = market_state(closes, dates, vols)
+    if st["state"] == "INSUFFICIENT_HISTORY":
+        return [
+            "### MARKET STATE (deterministic bottom/reversal detector)",
+            "- State: INSUFFICIENT_HISTORY - fewer than 120 sessions; no bottom/reversal call is possible.",
+        ]
+    m = st["metrics"]
+    trig = ", ".join(
+        f"{name}={'yes' if t['hit'] else 'no'}" for name, t in st["triggers"].items()
+    )
+    return [
+        "### MARKET STATE (deterministic bottom/reversal detector - quote this state; do not infer a different one)",
+        f"- State: **{st['state']}** - {st['action']}",
+        (
+            f"- 52-week position: close {m['last_close']:.2f} sits at {m['range_pos_52w_pct']:.1f}% of the "
+            f"52-week range (low {m['low_252']:.2f} / high {m['high_252']:.2f}) and "
+            f"{m['drawdown_from_52w_high_pct']:+.1f}% from the 52-week high"
+        ),
+        f"- Trigger checklist ({st['trigger_count']}/6): {trig}",
+        (
+            "- Classification rule: a low price alone is never a bottom call. OVERSOLD_UNCONFIRMED needs "
+            "a >=15% drawdown, RSI14 < 35 and zero triggers; BOTTOM_FORMING needs a >=15% drawdown, "
+            "RSI14 <= 40 and >=1 trigger; REVERSAL_CONFIRMED needs a >=10% drawdown, >=3 triggers including "
+            "a higher low or SMA20 reclaim. DOWNTREND/UPTREND describe the 200-day structure."
+        ),
+    ]
+
+
 def curl_raw(extra: list, url: str) -> str:
     proc = subprocess.run(
         ["curl", "-s", "--max-time", "30", "-H", "User-Agent: Mozilla/5.0", *extra, url],
@@ -556,7 +793,7 @@ def deterministic_stats_lines(closes: list[float], dates: list[str], ann_days: i
 
 
 def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "reports/facts_cache",
-                fii_csv: str = "") -> str:
+                fii_csv: str = "", state_out: str = "") -> str:
     s = symbol.upper()
     ann_days = annual_days(s)
     if not fii_csv:
@@ -665,6 +902,7 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
         except Exception as exc:
             beta_line = f"- Beta vs ^NSEI: NO_DATA_AVAILABLE (benchmark fetch failed: {str(exc)[:60]})"
     lines.extend(deterministic_stats_lines(closes, dates, ann_days, beta_line=beta_line))
+    lines.extend(market_state_lines(closes, dates, vols))
     lines.append(
         "Use these figures for levels, dates and percentages. Yahoo bars are split/dividend adjusted while "
         "NSE bhav and Coinbase are not; if a tool returns a different value for the same statistic, state the "
@@ -687,6 +925,20 @@ def build_block(symbol: str, as_of: str, data_dir: str, cache_dir: str = "report
     if sections:
         lines.append("")
         lines.extend(sections)
+    if state_out:
+        try:
+            st = market_state(closes, dates, vols)
+            st.update({
+                "symbol": symbol,
+                "as_of": as_of,
+                "generated_at": datetime.datetime.now(
+                    datetime.timezone.utc).isoformat(timespec="seconds"),
+            })
+            with open(state_out, "w", encoding="utf-8") as fh:
+                json.dump(st, fh, indent=2)
+                fh.write("\n")
+        except Exception:
+            pass
     return "\n".join(lines)
 
 
@@ -697,9 +949,10 @@ def main() -> int:
     ap.add_argument("--data-dir", default="IN_data")
     ap.add_argument("--cache-dir", default=os.environ.get("FACTS_CACHE_DIR", "reports/facts_cache"))
     ap.add_argument("--fii-csv", default=os.environ.get("FII_DII_CSV", DEFAULT_FII_CSV))
+    ap.add_argument("--state-out", default="")
     args = ap.parse_args()
     try:
-        print(build_block(args.symbol, args.as_of, args.data_dir, args.cache_dir, args.fii_csv))
+        print(build_block(args.symbol, args.as_of, args.data_dir, args.cache_dir, args.fii_csv, args.state_out))
     except Exception as exc:  # never fail the pipeline over facts
         print(f"NO_DATA_AVAILABLE (market facts computation failed: {str(exc)[:120]})")
     return 0

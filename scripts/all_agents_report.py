@@ -699,14 +699,25 @@ def matrix(args: argparse.Namespace) -> int:
 
     if not gate_passed:
         confidence = "None"
+        confidence_reason = "gate failed: " + "; ".join(gate_reasons)
     elif parsed == len(AGENTS) and spread <= 1 and abs(total) >= 0.6:
         confidence = "High"
+        confidence_reason = "all structured views parsed, narrow spread, strong weighted score"
     elif parsed >= MIN_PARSED and abs(total) >= MIN_ABS_SCORE:
         confidence = "Medium"
+        confidence_reason = "structured views parsed with a directional weighted score"
+    elif parsed == len(AGENTS) and coverage >= 1.0 and directions and len(set(directions)) == 1:
+        # Unanimous views with a flat weighted score are a confident "no edge"
+        # (typically all Hold), not an uncertain call. Label it honestly.
+        confidence = "Medium"
+        confidence_reason = ("unanimous structured views with no directional edge "
+                             "(all Hold) - high agreement, flat signal")
     else:
         confidence = "Low"
+        confidence_reason = "views disagree or the evidence is too weak to be directional"
     if coverage < 1.0 and confidence == "High":
         confidence = "Medium"
+        confidence_reason += "; capped at Medium because weight coverage < 100%"
 
     # Deterministic trend overlay (audited; only where a local series exists).
     trend = trend_prior(args.symbol, args.as_of, getattr(args, "data_dir", None))
@@ -722,6 +733,7 @@ def matrix(args: argparse.Namespace) -> int:
         "generated_at": now(),
         "recommendation": recommendation,
         "confidence": confidence,
+        "confidence_reason": confidence_reason,
         "weighted_score": total,
         "coverage": coverage,
         "parsed_views": parsed,
@@ -923,11 +935,16 @@ def check(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def constrain_final_text(text: str) -> tuple[str, bool]:
-    """Force Confidence: None when the final rating is No view.
+def constrain_final_text(text: str, matrix: dict | None = None) -> tuple[str, bool]:
+    """Align the FINAL CALL confidence with the deterministic matrix.
 
-    A No view is an abstention; carrying a Low/Medium confidence implies a
-    conviction the call does not have and confuses downstream auditing.
+    Rules:
+      - Rating No view => Confidence None. An abstention cannot carry conviction.
+      - Rating equals the matrix recommendation => Confidence is floored at the
+        matrix confidence. The matrix is the deterministic decision authority;
+        the synthesis may explain uncertainty in prose, but it may not understate
+        a call the matrix supports (the old behaviour surfaced as "everything is
+        Low confidence" even when all four views were unanimous).
     """
     lines = text.splitlines()
     rating = None
@@ -936,14 +953,32 @@ def constrain_final_text(text: str) -> tuple[str, bool]:
         if m:
             rating = m.group(1).strip()
             break
-    if (rating or "").strip().lower() != "no view":
+    norm_rating = normalize_stance(rating or "")
+    target = None
+    if norm_rating == "No view":
+        target = "None"
+    elif matrix:
+        rec = matrix.get("recommendation")
+        conf = matrix.get("confidence")
+        if rec and norm_rating == normalize_stance(rec) and conf in ("Medium", "High"):
+            target = conf
+    if target is None:
         return text, False
+    rank = {"": 0, "None": 0, "Low": 1, "Medium": 2, "High": 3}
     changed = False
     for i, ln in enumerate(lines):
         m = re.match(r"^(\s*Confidence:\s*)(.*)$", ln, re.IGNORECASE)
         if m:
-            if m.group(2).strip().lower() != "none":
-                lines[i] = m.group(1) + "None"
+            raw_conf = m.group(2).strip()
+            cur = normalize_confidence(raw_conf)
+            if target == "None":
+                new_conf = None if raw_conf.lower() == "none" else "None"
+            elif rank.get(cur, 0) < rank.get(target, 0):
+                new_conf = target
+            else:
+                new_conf = None
+            if new_conf is not None:
+                lines[i] = m.group(1) + new_conf
                 changed = True
             break
     if not changed:
@@ -957,7 +992,14 @@ def constrain_final_text(text: str) -> tuple[str, bool]:
 def constrain_final(args: argparse.Namespace) -> int:
     p = Path(args.file)
     text = p.read_text(encoding="utf-8")
-    new, changed = constrain_final_text(text)
+    matrix_payload = None
+    matrix_path = getattr(args, "matrix", "")
+    if matrix_path:
+        try:
+            matrix_payload = json.loads(Path(matrix_path).read_text(encoding="utf-8"))
+        except Exception:
+            matrix_payload = None
+    new, changed = constrain_final_text(text, matrix_payload)
     if changed:
         p.write_text(new, encoding="utf-8")
     print(json.dumps({"file": str(p), "changed": changed}))
@@ -998,6 +1040,7 @@ def main() -> int:
 
     five = sub.add_parser("constrain-final")
     five.add_argument("--file", required=True)
+    five.add_argument("--matrix", default="")
     five.set_defaults(func=constrain_final)
 
     three = sub.add_parser("manifest")
